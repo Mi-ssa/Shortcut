@@ -196,6 +196,87 @@ try {
 }
 ```
 
+## Fase 4: redirect-service
+
+El redirect-service sirve las redirecciones públicas leyendo únicamente Redis.
+Tras una respuesta 302 publica el evento de clic sin esperar la escritura en el
+stream `clicks:stream`. El evento incluye código, timestamp, país y dispositivo;
+no almacena la IP. `TRUST_PROXY` queda desactivado por defecto y solo debe
+activarse detrás de un proxy confiable.
+
+### Levantar y comprobar
+
+```powershell
+docker compose up -d --build redirect-service
+docker compose ps
+Invoke-RestMethod http://localhost:3003/health
+```
+
+### Probar redirección, errores y stream
+
+Usa un usuario nuevo si necesitas crear otro enlace (límite free: cinco por
+minuto). Estas instrucciones suponen que `url-service` y `auth-service` ya
+están levantados:
+
+```powershell
+$authUrl = "http://localhost:3001"
+$urlBase = "http://localhost:3002"
+$redirectBase = "http://localhost:3003"
+$email = "redirect-$([guid]::NewGuid().ToString('N'))@example.com"
+$password = "Password123!"
+$authBody = @{ email = $email; password = $password } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "$authUrl/auth/register" `
+  -ContentType "application/json" -Body $authBody | Out-Null
+$login = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
+  -ContentType "application/json" -Body $authBody
+$headers = @{ Authorization = "Bearer $($login.token)" }
+$linkBody = @{ url = "https://example.com/redirect-test" } | ConvertTo-Json
+$link = Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
+  -Headers $headers -ContentType "application/json" -Body $linkBody
+
+# No seguir redirecciones: espera HTTP/1.1 302 y Location correcto.
+curl.exe --include "$redirectBase/$($link.code)"
+
+# Código base62 válido pero inexistente: 404.
+curl.exe --include "$redirectBase/zzzzzz"
+
+# Formato inválido: 404 sin consultar Redis.
+curl.exe --include "$redirectBase/not-valid!"
+
+# Espera un momento para que se escriba el evento de forma asíncrona.
+Start-Sleep -Milliseconds 200
+docker compose exec redis redis-cli XLEN clicks:stream
+docker compose exec redis redis-cli XRANGE clicks:stream - + COUNT 5
+
+# Desactivar quita la clave Redis y la redirección pasa a 404 inmediatamente.
+Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
+  -Headers $headers -ContentType "application/json" `
+  -Body (@{ active = $false } | ConvertTo-Json)
+curl.exe --include "$redirectBase/$($link.code)"
+```
+
+Para comprobar la latencia local de 200 redirecciones sin seguir los 302:
+reactiva el enlace después de la prueba de desactivación anterior:
+
+```powershell
+Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
+  -Headers $headers -ContentType "application/json" `
+  -Body (@{ active = $true } | ConvertTo-Json) | Out-Null
+$code = $link.code
+$handler = [System.Net.Http.HttpClientHandler]::new()
+$handler.AllowAutoRedirect = $false
+$client = [System.Net.Http.HttpClient]::new($handler)
+$watch = [System.Diagnostics.Stopwatch]::StartNew()
+1..200 | ForEach-Object {
+  $response = $client.GetAsync("$redirectBase/$code").GetAwaiter().GetResult()
+  $response.Dispose()
+}
+$watch.Stop()
+$client.Dispose()
+"200 solicitudes: $([math]::Round($watch.Elapsed.TotalMilliseconds, 2)) ms total; " +
+"$([math]::Round($watch.Elapsed.TotalMilliseconds / 200, 2)) ms promedio"
+```
+
 ### Verificar las bases y Redis
 
 ```powershell

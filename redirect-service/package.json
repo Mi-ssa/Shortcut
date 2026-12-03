@@ -1,0 +1,21 @@
+{
+  "name": "redirect-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "check": "node --check src/server.js && node --check src/app.js && node --check src/config.js && node --check src/redis.js && node --check src/clickEvent.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "fastify": "^5.2.1",
+    "geoip-lite": "^2.0.3",
+    "ioredis": "^5.6.1",
+    "ua-parser-js": "^2.0.3",
+    "zod": "^4.6.7"
+  }
+}
