@@ -277,6 +277,157 @@ $client.Dispose()
 "$([math]::Round($watch.Elapsed.TotalMilliseconds / 200, 2)) ms promedio"
 ```
 
+## Fase 5: analytics-service
+
+El analytics-service consume `clicks:stream` con el grupo `analytics`, agrega
+contadores en Redis y expone estadísticas/reportes autenticados. Para iniciar:
+
+```powershell
+docker compose up -d --build analytics-service
+docker compose ps
+Invoke-RestMethod http://localhost:3004/health
+```
+
+El servicio usa el usuario PostgreSQL de solo lectura `analytics_reader`.
+`postgres/init/02-analytics-readonly.sh` lo crea en una instalación nueva y
+concede `SELECT` sobre las tablas existentes y futuras de `urls_db`. Los scripts
+de inicialización de PostgreSQL solo se ejecutan al crear el volumen por primera
+vez. Si ya tenías el volumen de las fases anteriores, aplica el mismo script
+una vez. Recrear el contenedor actualiza el montaje del script y su variable de
+entorno; conserva el volumen de datos:
+
+```powershell
+docker compose up -d --force-recreate postgres
+do {
+  Start-Sleep -Seconds 1
+  docker compose exec -T postgres pg_isready -U url_admin -d urls_db | Out-Null
+} until ($LASTEXITCODE -eq 0)
+docker compose exec postgres sh /docker-entrypoint-initdb.d/02-analytics-readonly.sh
+docker compose restart analytics-service
+```
+
+`ANALYTICS_DB_URL` debe usar la contraseña de `ANALYTICS_DB_PASSWORD`; ambos
+valores están en `.env`. El pool también inicia transacciones en modo de solo
+lectura.
+
+### Probar clics, propiedad y reportes
+
+Se asume que auth-service, url-service y redirect-service ya están levantados.
+Los comandos generan usuarios únicos para que la prueba se pueda repetir:
+
+```powershell
+$authUrl = "http://localhost:3001"
+$urlBase = "http://localhost:3002"
+$redirectBase = "http://localhost:3003"
+$analyticsBase = "http://localhost:3004"
+$suffix = [guid]::NewGuid().ToString("N")
+$password = "Password123!"
+$ownerEmail = "analytics-owner-$suffix@example.com"
+$otherEmail = "analytics-other-$suffix@example.com"
+
+foreach ($email in @($ownerEmail, $otherEmail)) {
+  $body = @{ email = $email; password = $password } | ConvertTo-Json -Compress
+  curl.exe -sS -X POST "$authUrl/auth/register" `
+    -H "Content-Type: application/json" --data-raw $body | Out-Null
+}
+
+$ownerBody = @{ email = $ownerEmail; password = $password } | ConvertTo-Json -Compress
+$otherBody = @{ email = $otherEmail; password = $password } | ConvertTo-Json -Compress
+$ownerLogin = curl.exe -sS -X POST "$authUrl/auth/login" `
+  -H "Content-Type: application/json" --data-raw $ownerBody | ConvertFrom-Json
+$otherLogin = curl.exe -sS -X POST "$authUrl/auth/login" `
+  -H "Content-Type: application/json" --data-raw $otherBody | ConvertFrom-Json
+$ownerHeaders = @("-H", "Authorization: Bearer $($ownerLogin.token)")
+$otherHeaders = @("-H", "Authorization: Bearer $($otherLogin.token)")
+
+# Crear el enlace con campaña demo y guardar su código.
+$linkBody = @{ url = "https://example.com/analytics-one"; campaign = "demo" } |
+  ConvertTo-Json -Compress
+$link = curl.exe -sS -X POST "$urlBase/links" @ownerHeaders `
+  -H "Content-Type: application/json" --data-raw $linkBody | ConvertFrom-Json
+$link
+
+# Generar diez redirecciones HTTP 302 sin seguirlas.
+1..10 | ForEach-Object {
+  curl.exe -sS -o NUL -w "%{http_code}`n" `
+    -H "User-Agent: analytics-test" "$redirectBase/$($link.code)"
+}
+Start-Sleep -Seconds 2
+
+# El total debe ser 10; byDay incluye hoy en UTC. En local se espera XX/unknown.
+$stats = curl.exe -sS "$analyticsBase/stats/$($link.code)" @ownerHeaders |
+  ConvertFrom-Json
+$stats | ConvertTo-Json -Depth 5
+(Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+
+# Otro usuario obtiene 404 y una llamada sin token obtiene 401.
+curl.exe -sS -o NUL -w "HTTP %{http_code}`n" `
+  "$analyticsBase/stats/$($link.code)" @otherHeaders
+curl.exe -sS -o NUL -w "HTTP %{http_code}`n" `
+  "$analyticsBase/stats/$($link.code)"
+
+# Segundo enlace de la misma campaña y cinco clics adicionales.
+$secondBody = @{ url = "https://example.com/analytics-two"; campaign = "demo" } |
+  ConvertTo-Json -Compress
+$secondLink = curl.exe -sS -X POST "$urlBase/links" @ownerHeaders `
+  -H "Content-Type: application/json" --data-raw $secondBody | ConvertFrom-Json
+1..5 | ForEach-Object {
+  curl.exe -sS -o NUL -w "%{http_code}`n" `
+    -H "User-Agent: analytics-test" "$redirectBase/$($secondLink.code)"
+}
+Start-Sleep -Seconds 2
+
+# La campaña debe sumar 15 clics y listar dos enlaces; el topLinks los ordena.
+curl.exe -sS "$analyticsBase/reports/campaigns" @ownerHeaders |
+  ConvertFrom-Json | ConvertTo-Json -Depth 5
+curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
+  ConvertFrom-Json | ConvertTo-Json -Depth 5
+
+# Reiniciar no debe alterar los 15 ya contabilizados ni perder clics nuevos.
+$beforeRestart = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
+  ConvertFrom-Json
+docker compose restart analytics-service
+do {
+  Start-Sleep -Seconds 1
+  try {
+    $health = Invoke-RestMethod "$analyticsBase/health"
+  } catch {
+    $health = $null
+  }
+} until ($health.status -eq "ok")
+$afterRestart = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
+  ConvertFrom-Json
+"Antes: $($beforeRestart.total); después del reinicio: $($afterRestart.total)"
+
+curl.exe -sS -o NUL -w "%{http_code}`n" `
+  -H "User-Agent: analytics-test" "$redirectBase/$($link.code)"
+do {
+  Start-Sleep -Milliseconds 300
+  $afterNewClick = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
+    ConvertFrom-Json
+} until ($afterNewClick.total -eq ($beforeRestart.total + 1))
+"Después del clic nuevo: $($afterNewClick.total) (esperado: 16)"
+
+# El grupo debe quedar con cero pendientes; muestra también las claves de enlace.
+docker compose exec redis redis-cli XINFO GROUPS clicks:stream
+docker compose exec redis redis-cli XPENDING clicks:stream analytics
+docker compose exec redis redis-cli KEYS "clicks:*"
+```
+
+Las diez primeras respuestas de redirección y las cinco siguientes deben ser
+`302`; las respuestas de propiedad deben ser `404` para el otro usuario y `401`
+sin token. El reporte de `demo` debe mostrar total `15`, dos enlaces y el clic
+adicional tras el reinicio elevarlo a `16`. En localhost se esperan el país
+`XX` y dispositivo `unknown`. `XINFO GROUPS` debe mostrar `pending` en `0`;
+`XPENDING` debe indicar cero eventos sin confirmar.
+
+La escritura de contadores y la marca `analytics:processed:<id-del-stream>` se
+hacen en una misma transacción Redis con `WATCH/MULTI`. La marca dura siete días:
+si el proceso cae después de contar pero antes de `XACK`, el reintento detecta la
+marca, no incrementa otra vez y confirma el mensaje. El consumidor reclama los
+pendientes al arrancar; si falla un evento, queda pendiente y el error se
+registra. Los contadores no tienen TTL.
+
 ### Verificar las bases y Redis
 
 ```powershell
