@@ -1,0 +1,2 @@
+CREATE DATABASE auth_db;
+CREATE DATABASE urls_db;
