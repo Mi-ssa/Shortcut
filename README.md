@@ -88,6 +88,114 @@ $headers = @{ Authorization = "Bearer $($login.token)" }
 Invoke-RestMethod -Uri "$baseUrl/auth/me" -Headers $headers
 ```
 
+## Fase 3: url-service
+
+El url-service crea y administra enlaces usando PostgreSQL (`urls_db`) y Redis.
+Los enlaces del plan free expiran según `DEFAULT_TTL_SECONDS` (30 días por
+defecto); el plan premium no expira si no se envía `ttlSeconds`. El límite free
+por defecto es de cinco creaciones por minuto. Los valores se configuran en
+`.env`.
+
+### Levantar url-service
+
+Desde la raíz del proyecto:
+
+```powershell
+docker compose up -d --build url-service
+docker compose ps
+Invoke-RestMethod http://localhost:3002/health
+```
+
+Compose espera a que PostgreSQL y Redis estén saludables. El servicio se
+publica solo en `127.0.0.1:3002`; la migración de `urls_db` se ejecuta al
+arrancar.
+
+### Probar propiedad, administración y rate limit
+
+Este ejemplo crea dos usuarios de prueba vía auth-service. Usa un propietario
+nuevo para que el límite inicial de cinco enlaces no esté consumido:
+
+```powershell
+$authUrl = "http://localhost:3001"
+$urlBase = "http://localhost:3002"
+$suffix = [guid]::NewGuid().ToString("N")
+$ownerEmail = "owner-$suffix@example.com"
+$otherEmail = "other-$suffix@example.com"
+$password = "Password123!"
+
+foreach ($email in @($ownerEmail, $otherEmail)) {
+  $body = @{ email = $email; password = $password } | ConvertTo-Json
+  Invoke-RestMethod -Method Post -Uri "$authUrl/auth/register" `
+    -ContentType "application/json" -Body $body | Out-Null
+}
+
+$ownerLogin = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
+  -ContentType "application/json" `
+  -Body (@{ email = $ownerEmail; password = $password } | ConvertTo-Json)
+$otherLogin = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
+  -ContentType "application/json" `
+  -Body (@{ email = $otherEmail; password = $password } | ConvertTo-Json)
+$ownerHeaders = @{ Authorization = "Bearer $($ownerLogin.token)" }
+$otherHeaders = @{ Authorization = "Bearer $($otherLogin.token)" }
+
+# Crear con token; devuelve code, shortUrl, longUrl y expiresAt
+$createBody = @{ url = "https://example.com/campaign"; campaign = "demo" } | ConvertTo-Json
+$link = Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
+  -Headers $ownerHeaders -ContentType "application/json" -Body $createBody
+$link
+
+# Crear sin token: espera 401
+try {
+  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
+    -ContentType "application/json" -Body $createBody
+} catch {
+  [int]$_.Exception.Response.StatusCode
+}
+
+# Listar y consultar detalle como dueño
+Invoke-RestMethod -Uri "$urlBase/links?limit=20&offset=0" -Headers $ownerHeaders
+Invoke-RestMethod -Uri "$urlBase/links/$($link.code)" -Headers $ownerHeaders
+
+# Consultar el enlace con otro usuario: espera 404
+try {
+  Invoke-RestMethod -Uri "$urlBase/links/$($link.code)" -Headers $otherHeaders
+} catch {
+  [int]$_.Exception.Response.StatusCode
+}
+
+# Desactivar y reactivar
+Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
+  -Headers $ownerHeaders -ContentType "application/json" `
+  -Body (@{ active = $false } | ConvertTo-Json)
+Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
+  -Headers $ownerHeaders -ContentType "application/json" `
+  -Body (@{ active = $true } | ConvertTo-Json)
+
+# Verificar que Redis contiene el destino y un TTL positivo
+docker compose exec redis redis-cli GET "url:$($link.code)"
+docker compose exec redis redis-cli TTL "url:$($link.code)"
+
+# Eliminar el enlace: espera 204; la clave Redis queda borrada
+Invoke-RestMethod -Method Delete -Uri "$urlBase/links/$($link.code)" `
+  -Headers $ownerHeaders
+docker compose exec redis redis-cli GET "url:$($link.code)"
+
+# El primer enlace ya consumió 1 de 5. Crear 4 más debe pasar; el siguiente da 429.
+for ($i = 0; $i -lt 4; $i++) {
+  $body = @{ url = "https://example.com/rate-test/$i" } | ConvertTo-Json
+  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
+    -Headers $ownerHeaders -ContentType "application/json" -Body $body | Out-Null
+}
+$lastBody = @{ url = "https://example.com/rate-test/blocked" } | ConvertTo-Json
+try {
+  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
+    -Headers $ownerHeaders -ContentType "application/json" -Body $lastBody
+} catch {
+  [int]$_.Exception.Response.StatusCode
+  $_.Exception.Response.Headers["Retry-After"]
+}
+```
+
 ### Verificar las bases y Redis
 
 ```powershell
