@@ -449,3 +449,34 @@ Para borrar también los datos persistidos (acción irreversible):
 ```powershell
 docker compose down --volumes
 ```
+
+## Fase 6: gateway Nginx
+
+Nginx Alpine es el punto de entrada unificado en `http://localhost:8080`. El
+gateway espera los healthchecks de los cuatro servicios. Conserva las rutas
+originales de auth, links, stats y reports, y envía los códigos cortos al
+redirect-service. El servicio de redirección confía en los encabezados del
+gateway; Nginx reemplaza `X-Forwarded-For` con la IP del cliente y aplica
+`10 r/s` con ráfaga de `20` a `/auth/*`.
+
+### Levantar y comprobar
+
+Desde la raíz del proyecto:
+
+```powershell
+docker compose up -d gateway
+docker compose ps
+Invoke-RestMethod http://localhost:8080/health
+```
+
+Compose levanta los cuatro servicios requeridos si aún no están activos. La
+respuesta de health debe ser `{ "status": "ok" }`. Usa `http://localhost:8080`
+como base URL para crear enlaces; el `shortUrl` generado debe apuntar al gateway.
+
+Para comprobar la protección de `/auth/login`, envía varias solicitudes
+consecutivas desde la misma IP y observa respuestas `429` después de consumir
+la ráfaga. Para probar GeoIP localmente, cambia temporalmente en
+`gateway/nginx.conf` el valor de `X-Forwarded-For` de `$remote_addr` a
+`$http_x_forwarded_for`, recrea el gateway y envía un encabezado con una IP
+pública conocida. Restaura `$remote_addr` al terminar: no habilites el
+encabezado entrante en un entorno accesible a terceros.
