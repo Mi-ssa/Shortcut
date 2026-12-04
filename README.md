@@ -336,13 +336,26 @@ La capacidad sostenida medida en este equipo es de aproximadamente **1000 req/s*
 
 La medición no representa un entorno de producción: el generador k6, gateway, servicios, Redis y PostgreSQL compartieron una sola máquina, con Docker limitado a unos 2.7 GB de RAM. Los umbrales y la capacidad dependen del hardware, la configuración de Docker/WSL y la carga concurrente.
 
+## Frontend
+
+Para iniciar la interfaz en desarrollo:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Abre http://localhost:5173. La aplicación incluye registro e inicio de sesión, gestión de enlaces, estadísticas por enlace y reportes por campaña. La URL del gateway se configura con `VITE_GATEWAY_URL`; consulta `frontend/.env.example` para el valor local.
+
+El JWT se guarda en `sessionStorage` y se elimina al cerrar sesión o cuando una ruta protegida devuelve 401. Al cerrar la pestaña, la sesión también termina. Este almacenamiento reduce la persistencia frente a `localStorage`, pero no protege contra ataques XSS; evita ejecutar código no confiable en el origen de la aplicación.
+
 ## 11. Limitaciones y trabajo futuro
 
 - Los JWT duran una hora y no hay refresh tokens.
 - El secreto JWT es simétrico y compartido; una alternativa para despliegues con mayor separación de confianza es firmar con clave privada y validar con clave pública.
 - En localhost, GeoIP suele devolver país `XX`; se necesita una IP pública observada correctamente a través del gateway para obtener país.
 - Los contadores de clics y campañas no expiran. Las marcas de idempotencia sí expiran a los siete días; el stream se recorta aproximadamente a su longitud máxima configurada.
-- El frontend React no está implementado; `frontend/` solo contiene el marcador de carpeta.
 - Para escalar redirecciones, ejecutar varias réplicas de redirect-service detrás de Nginx y ajustar conexiones/recursos; para Redis, evaluar cluster o réplicas de lectura según el patrón de escrituras. Revisar la retención del stream y los consumidores antes de aumentar carga.
 
 ## 12. Estructura del repositorio
@@ -361,7 +374,7 @@ La medición no representa un entorno de producción: el generador k6, gateway, 
 │   │   └── routes/                # Endpoints de estadísticas y reportes
 │   ├── Dockerfile                 # Imagen del servicio
 │   └── package.json               # Dependencias y comandos
-├── frontend/                      # Reservado para frontend; no implementado
+├── frontend/                      # Interfaz React + Vite
 ├── gateway/                       # Configuración de Nginx
 │   └── nginx.conf                # Enrutamiento y rate limit de auth
 ├── load-tests/                    # Escenarios k6 e instrucciones
