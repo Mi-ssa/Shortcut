@@ -1,482 +1,392 @@
-# Acortador de URLs con analítica
+# Acortador de URLs con analítica en tiempo real
 
-Proyecto académico de una API de acortamiento de URLs basada en microservicios.
+## 1. Título y descripción
 
-## Fase 1: infraestructura base
+Esta API de microservicios responde a la necesidad de crear enlaces cortos para campañas y medir clics por fecha, país y dispositivo. Su objetivo es responder redirecciones con baja latencia y agregar las estadísticas en segundo plano, sin bloquear al visitante.
 
-PostgreSQL 16 contiene las bases `auth_db` y `urls_db`; Redis 7 usa persistencia.
-RedisInsight está disponible para inspeccionar Redis.
+La escalabilidad se apoya en la consulta de solo lectura del mapeo Redis en la ruta crítica, la publicación asíncrona de eventos mediante Redis Streams, el consumo independiente por analytics-service y servicios desplegables en contenedores separados. La capacidad real depende de los recursos de despliegue; los resultados medidos están en [Pruebas de carga](#10-pruebas-de-carga-k6).
 
-## Fase 2: auth-service
+## 2. Stack tecnológico
 
-El servicio registra usuarios, inicia sesión y emite JWT. La migración de
-`auth_db` se aplica automáticamente antes de iniciar el servidor.
+Las versiones indicadas son las etiquetas de las imágenes y los rangos declarados en `package.json`; los rangos con `^` no fijan una versión de parche.
 
-### Requisitos y configuración
+| Tecnología | Versión declarada | Uso |
+|---|---|---|
+| Node.js | `node:lts-alpine`; los servicios declaran `>=22` | Runtime de los cuatro servicios |
+| Fastify | `^5.2.1` | API HTTP de los servicios |
+| PostgreSQL | `16-alpine` | Persistencia relacional en las bases separadas `auth_db` y `urls_db` |
+| Redis | `7-alpine`; cliente `ioredis ^5.6.1` | Mapeos, contadores, rate limiting y Redis Streams |
+| Nginx | `nginx:alpine` | Gateway y único punto de entrada recomendado |
+| RedisInsight | `redis/redisinsight:latest` | Inspección visual de Redis |
+| `@fastify/jwt` | `^10.2.9` | Emisión y validación local de JWT |
+| `bcryptjs` | `^3.0.2` | Hash y verificación de contraseñas |
+| `pg` | `^8.13.3` | Conexiones a PostgreSQL |
+| `zod` | `^4.6.7` | Validación de configuración y entradas |
+| `dotenv` | `^16.4.7` | Carga de variables de entorno |
+| `geoip-lite` | `^2.0.3` | Resolución local de país a partir de IP |
+| `ua-parser-js` | `^2.0.3` | Clasificación del dispositivo desde User-Agent |
+| k6 | Imagen `grafana/k6` (sin etiqueta fijada en los comandos) | Pruebas de carga y consistencia |
 
-- Docker Desktop con Docker Compose
-- Copia `.env.example` a `.env` solo si aún no existe y revisa sus valores.
-- `AUTH_DB_URL` debe apuntar a `auth_db` usando el host `postgres` dentro de
-  Docker. Si cambias la contraseña de PostgreSQL, actualiza también la URL.
-- No uses credenciales de desarrollo ni el `JWT_SECRET` de ejemplo en
-  producción.
+Se usa PostgreSQL en lugar de SQLite porque la persistencia pertenece a servicios separados, requiere acceso concurrente desde contenedores y transacciones durables. Dos bases aíslan los datos de autenticación y de enlaces; SQLite necesitaría compartir un archivo y no ofrece el mismo modelo operativo para estos servicios concurrentes.
 
-### Levantar la infraestructura y el servicio
+## 3. Arquitectura
 
-Desde la raíz del proyecto (PowerShell):
+```mermaid
+flowchart LR
+    C[Cliente] -->|HTTP| G[Gateway Nginx :8080]
+    G -->|/auth/*| A[auth-service :3001]
+    G -->|/links/*| U[url-service :3002]
+    G -->|/{code}| R[redirect-service :3003]
+    G -->|/stats/* y /reports/*| N[analytics-service :3004]
+
+    A -->|usuarios| PA[(PostgreSQL: auth_db)]
+    U -->|enlaces| PU[(PostgreSQL: urls_db)]
+    N -->|lecturas de enlaces, rol de solo lectura| PU
+
+    U -->|SET url:{code}, INCR counter:links, rate limit| D[(Redis 7)]
+    R -->|GET url:{code}| D
+    R -.->|XADD asíncrono: clicks:stream| D
+    D -->|XREADGROUP, consumer group analytics| N
+    N -->|INCR/HINCRBY: clicks:{code}, campaign:*| D
+    N -->|caché de metadatos| D
+    N -->|lectura de contadores| D
+
+    D --- K1[url:{code}]
+    D --- K2[counter:links y ratelimit:{userId}]
+    D --- K3[clicks:{code} y agregados]
+    D --- K4[clicks:stream]
+```
+
+| Microservicio | Puerto local | Responsabilidad |
+|---|---:|---|
+| auth-service | 3001 | Registro, login, emisión JWT e identidad del usuario |
+| url-service | 3002 | CRUD de enlaces, propiedad, generación de códigos, TTL y límite de creación |
+| redirect-service | 3003 | Resolver códigos desde Redis, responder 302 y publicar eventos de clic |
+| analytics-service | 3004 | Consumir el stream, agregar contadores y servir estadísticas e informes |
+| Gateway Nginx | 8080 | Enrutar las rutas públicas, limitar solicitudes de `/auth` y normalizar la IP reenviada |
+
+PostgreSQL, Redis, RedisInsight y los puertos de los servicios están ligados a `127.0.0.1` en Compose. Los puertos internos de los servicios son útiles para comprobarlos durante el desarrollo; para uso normal se recomienda acceder por el gateway.
+
+## 4. Flujos principales
+
+### a. Crear un enlace
+
+```mermaid
+sequenceDiagram
+    actor Cliente
+    participant Gateway as Gateway Nginx
+    participant URL as url-service
+    participant Redis
+    participant DB as PostgreSQL urls_db
+
+    Cliente->>Gateway: POST /links + Bearer JWT
+    Gateway->>URL: Reenvía la solicitud
+    URL->>URL: Valida JWT localmente y valida entrada
+    URL->>Redis: INCR ratelimit:{userId} y fija EXPIRE inicial
+    alt Se excede el límite
+        URL-->>Cliente: 429 + Retry-After
+    else Permitido
+        URL->>Redis: INCR counter:links; codifica el valor en base62
+        URL->>DB: BEGIN e INSERT del enlace
+        URL->>Redis: SET url:{code} con TTL o sin expiración
+        URL->>DB: COMMIT
+        URL-->>Cliente: 201 con código, shortUrl y fecha de expiración
+    end
+```
+
+El plan free usa `DEFAULT_TTL_SECONDS` cuando no se especifica TTL (30 días por defecto) y no permite superarlo. El plan premium puede indicar `ttlSeconds`; si lo omite, el enlace no expira. El límite de creación es configurable por plan y ventana.
+
+### b. Redirección y conteo
+
+```mermaid
+sequenceDiagram
+    actor Cliente
+    participant Gateway as Gateway Nginx
+    participant Redirect as redirect-service
+    participant Redis
+    participant Analytics as analytics-service
+    participant DB as PostgreSQL urls_db
+
+    Cliente->>Gateway: GET /{code}
+    Gateway->>Redirect: Reenvía la ruta del código
+    Redirect->>Redis: GET url:{code}
+    alt Código no existe
+        Redis-->>Redirect: nil
+        Redirect-->>Cliente: 404
+    else Código encontrado
+        Redis-->>Redirect: URL larga
+        Redirect-->>Cliente: 302 + Location
+        par Publicación no bloqueante
+            Redirect-)Redis: XADD clicks:stream (code, timestamp, country, device)
+        and Consumo del evento
+            Analytics->>Redis: XREADGROUP (grupo analytics)
+            Analytics->>DB: Consulta metadatos de campaña con rol de solo lectura
+            Analytics->>Redis: WATCH/MULTI, incrementa contadores y marca evento
+            Analytics->>Redis: XACK
+        end
+    end
+```
+
+## 5. Trazabilidad de requerimientos RF1–RF10
+
+| Requerimiento | Cómo se cumple | Servicio | Archivo(s) clave | Cómo comprobarlo |
+|---|---|---|---|---|
+| RF1. Registro e inicio de sesión con JWT | Persiste usuario y hash; login devuelve JWT con `sub` (id) y plan | auth-service | `auth-service/src/routes/auth.js`, `auth-service/src/migrations/001_init.sql` | `POST /auth/register`, `POST /auth/login`; consultar `GET /auth/me` con token |
+| RF2. Crear URL corta única | `INCR counter:links` y codificación base62; código único en `links.code` | url-service | `url-service/src/routes/links.js`, `url-service/src/shortcode.js`, `url-service/src/migrations/001_init.sql` | `POST /links` con Bearer JWT; debe responder 201 |
+| RF3. Guardar código → URL con TTL o persistencia | Guarda fila en PostgreSQL y valor `url:{code}` en Redis; TTL por plan | url-service | `url-service/src/routes/links.js`, `url-service/src/config.js` | `docker compose exec redis redis-cli GET url:<code>` y `TTL url:<code>` |
+| RF4. Resolver públicamente `GET /{codigo}` | Lee Redis, responde 302 y no consulta PostgreSQL | redirect-service | `redirect-service/src/app.js` | `curl.exe --include http://localhost:8080/<code>` |
+| RF5. Contar clics por enlace, día, país y dispositivo | Evento contiene código, timestamp, país y dispositivo; analytics agrega en Redis | redirect-service, analytics-service | `redirect-service/src/clickEvent.js`, `analytics-service/src/consumer.js`, `analytics-service/src/stats.js` | Generar redirecciones y consultar `GET /stats/<code>` |
+| RF6. Solo dueño consulta estadísticas | JWT local más consulta de propiedad `code` y `user_id`; ajeno recibe 404 | analytics-service | `analytics-service/src/app.js`, `analytics-service/src/routes/stats.js` | Consultar `GET /stats/<code>` con token de otro usuario; debe dar 404 |
+| RF7. Leer y agregar estadísticas en tiempo real | API lee contadores Redis; worker agrega eventos de Redis Streams | analytics-service | `analytics-service/src/stats.js`, `analytics-service/src/consumer.js`, `analytics-service/src/routes/stats.js` | `GET /stats/<code>` y `GET /reports/campaigns` |
+| RF8. Eliminar o desactivar enlaces | Operaciones autenticadas; al desactivar/eliminar se quita `url:{code}` | url-service | `url-service/src/routes/links.js` | `PATCH /links/<code>` con `{"active":false}` o `DELETE /links/<code>` |
+| RF9. Rate limiting por usuario en creación | Script Lua usa `INCR` y `EXPIRE` inicial de `ratelimit:{userId}` | url-service | `url-service/src/rateLimit.js`, `url-service/src/config.js` | Superar el límite de `POST /links`; respuesta 429 con `Retry-After` |
+| RF10. Reportes agregados por campaña | Consumer agrega eventos por campaña y reportes consultan contadores y enlaces | analytics-service | `analytics-service/src/consumer.js`, `analytics-service/src/reports.js`, `analytics-service/src/routes/stats.js` | `GET /reports/campaigns` o `GET /reports/campaigns/<campaign>` |
+
+## 6. Modelo de datos y claves Redis
+
+### PostgreSQL
+
+Las columnas siguientes corresponden a las migraciones existentes.
+
+| Base / tabla | Campos |
+|---|---|
+| `auth_db.users` | `id UUID PRIMARY KEY DEFAULT gen_random_uuid()`, `email TEXT UNIQUE NOT NULL`, `password_hash TEXT NOT NULL`, `plan TEXT NOT NULL DEFAULT 'free'` (restringido a `free` o `premium`), `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` |
+| `urls_db.links` | `id UUID PRIMARY KEY DEFAULT gen_random_uuid()`, `code TEXT UNIQUE NOT NULL`, `long_url TEXT NOT NULL`, `user_id UUID NOT NULL`, `campaign TEXT NULL`, `active BOOLEAN NOT NULL DEFAULT true`, `expires_at TIMESTAMPTZ NULL`, `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` |
+
+`urls_db.links.user_id` identifica al usuario propietario, pero no tiene una foreign key a `auth_db.users`: son bases distintas. Existe un índice por `links.user_id`.
+
+### Redis
+
+| Clave | Tipo / contenido | TTL | Quién escribe / quién lee |
+|---|---|---|---|
+| `url:{code}` | String: URL larga | El TTL del enlace; sin expiración si el plan y solicitud lo permiten | url-service escribe, actualiza o elimina; redirect-service lee |
+| `counter:links` | String entero usado como contador atómico | Sin TTL | url-service incrementa para generar códigos |
+| `ratelimit:{userId}` | String entero de solicitudes de creación | Ventana configurada; expiración establecida en la primera solicitud de la ventana | url-service incrementa y comprueba |
+| `clicks:{code}` | String entero: clics totales | Sin TTL | analytics-service incrementa; stats y reports leen |
+| `clicks:{code}:{fecha}` | String entero: clics del día UTC `YYYY-MM-DD` | Sin TTL | analytics-service incrementa; stats lee |
+| `clicks:{code}:country` | Hash país → cantidad | Sin TTL | analytics-service incrementa; stats lee |
+| `clicks:{code}:device` | Hash dispositivo → cantidad | Sin TTL | analytics-service incrementa; stats lee |
+| `campaign:{userId}:{campaign}:total` | String entero: total de campaña | Sin TTL | analytics-service incrementa; reports lee |
+| `campaign:{userId}:{campaign}:daily:{fecha}` | String entero: total diario de campaña | Sin TTL | analytics-service incrementa; reports lee |
+| `campaign:{userId}:{campaign}:country` | Hash país → cantidad | Sin TTL | analytics-service incrementa; reports lee |
+| `campaign:{userId}:{campaign}:device` | Hash dispositivo → cantidad | Sin TTL | analytics-service incrementa; reports lee |
+| `clicks:stream` | Redis Stream con campos `code`, `ts`, `country`, `device` | No tiene TTL temporal; se recorta aproximadamente a `CLICK_STREAM_MAXLEN` (100 000 por defecto) | redirect-service publica; analytics-service consume en el grupo `analytics` |
+| `analytics:processed:{id}` | String `"1"` para idempotencia por ID del evento | 7 días | analytics-service escribe y consulta durante el procesamiento |
+| `link:meta:{code}` | String JSON con `userId` y `campaign`, o JSON `null` | `LINK_META_TTL_SECONDS` (300 s por defecto) | analytics-service escribe al consultar PostgreSQL y lee como caché |
+
+Las claves y sus expiraciones se implementan en `url-service/src/routes/links.js`, `url-service/src/rateLimit.js`, `url-service/src/shortcode.js`, `redirect-service/src/clickEvent.js`, `analytics-service/src/consumer.js` y `analytics-service/src/stats.js`.
+
+## 7. API expuesta por el gateway
+
+Todas las rutas se sirven desde `http://localhost:8080`. Excepto redirección y salud, requieren `Authorization: Bearer <JWT>` donde se indica.
+
+| Método | Ruta | Auth | Descripción y respuestas principales |
+|---|---|---|---|
+| GET | `/health` | No | Salud estática del gateway: 200 |
+| POST | `/auth/register` | No | Registro: 201; 400 validación; 409 correo duplicado |
+| POST | `/auth/login` | No | Login: 200 con `token`; 401 con mensaje genérico |
+| GET | `/auth/me` | Sí | Perfil autenticado: 200; 401 token inválido/ausente |
+| POST | `/links` | Sí | Crea enlace: 201; 400 entrada/TTL; 429 rate limit |
+| GET | `/links` | Sí | Lista enlaces del dueño con `limit` y `offset`: 200 |
+| GET | `/links/:code` | Sí | Detalle del dueño: 200; 404 inexistente o ajeno |
+| PATCH | `/links/:code` | Sí | Cambia `active`: 200; 404 ajeno/inexistente; 409 al reactivar expirado |
+| DELETE | `/links/:code` | Sí | Elimina enlace: 204; 404 ajeno/inexistente |
+| GET | `/:code` | No | Redirección: 302 con `Location`; 404 inválido/inexistente; 503 Redis no disponible |
+| GET | `/stats/:code` | Sí | Contadores de enlace; `days` opcional (1–90, predeterminado 7): 200; 404 ajeno/inexistente |
+| GET | `/reports/campaigns` | Sí | Resumen de campañas del usuario: 200 |
+| GET | `/reports/campaigns/:campaign` | Sí | Detalle de campaña y enlaces principales; `days` opcional: 200 o 404 |
+
+Las rutas para códigos cortos solo aceptan de 6 a 16 caracteres alfanuméricos. Nginx solo reenvía al servicio de redirección rutas que cumplan ese patrón.
+
+## 8. Decisiones de diseño y seguridad
+
+- **JWT compartido:** auth-service firma con `JWT_SECRET`; url-service y analytics-service validan localmente con el mismo secreto, sin llamada de red a auth-service. El token incluye `sub` (UUID del usuario) y, para el servicio URL, el plan. La expiración declarada por defecto es `1h`.
+- **Contraseñas:** bcryptjs genera/verifica el hash (10 rondas); no se guarda la contraseña en texto plano.
+- **Privacidad de recursos:** enlaces y estadísticas ajenos responden 404, en vez de revelar su existencia con 403. El login usa el mismo mensaje para usuario inexistente y contraseña incorrecta.
+- **Códigos:** `INCR counter:links` genera un contador atómico que se codifica en base62. La columna `links.code` también es única.
+- **Ruta rápida de redirección:** redirect-service solo lee el mapeo Redis; no se conecta a PostgreSQL. Responde 302 y agenda el XADD con `setImmediate`, registrando fallos de publicación sin retrasar la respuesta.
+- **Idempotencia:** analytics-service usa `WATCH/MULTI` para incrementar contadores y guardar la marca `analytics:processed:{id}` en la misma transacción; luego confirma el evento con `XACK`.
+- **Lectura de analítica:** `analytics_reader` tiene permisos de solo lectura en `urls_db`; el pool también establece transacciones de solo lectura.
+- **IP de cliente:** Nginx reemplaza `X-Forwarded-For` con `$remote_addr`; evita confiar en un valor enviado por el cliente para GeoIP. Compose habilita `TRUST_PROXY` solo en redirect-service detrás de este gateway.
+- **Límites en dos capas:** Nginx limita `/auth` a 10 solicitudes/s con ráfaga 20 por IP; url-service limita creación con contadores Redis por usuario/plan (por defecto, free: 5 y premium: 20 por ventana de 60 s).
+- **Exposición de red:** Compose publica puertos en `127.0.0.1`, no en todas las interfaces. Los Dockerfiles de los cuatro servicios Node usan `USER node`.
+- **Secretos:** `.env` no se debe compartir ni versionar. Sustituye el secreto y contraseñas de ejemplo antes de ejecutar fuera de un entorno local.
+
+## 9. Cómo ejecutar
+
+### Requisitos y arranque
+
+Se requiere Docker Desktop con Docker Compose y PowerShell. Desde la raíz, si todavía no existe `.env`:
 
 ```powershell
-docker compose up -d --build auth-service
+Copy-Item .env.example .env
+```
+
+Edita `.env`: establece un `JWT_SECRET` aleatorio de al menos 32 caracteres y cambia las contraseñas de PostgreSQL, incluyendo las URLs de conexión que contienen credenciales. No pegues el contenido de `.env` en tickets, capturas o repositorios.
+
+Levanta toda la aplicación y sus dependencias:
+
+```powershell
+docker compose up -d --build
 docker compose ps
 ```
 
-Compose inicia PostgreSQL primero y espera a que su healthcheck pase. El
-auth-service queda publicado solo en `127.0.0.1`, en el puerto indicado por
-`AUTH_PORT` (3001 por defecto).
-
-### Comprobar el healthcheck
+Compose espera los healthchecks de PostgreSQL y Redis antes de iniciar los servicios que los necesitan, y espera a los cuatro servicios antes del gateway. Comprobaciones de salud:
 
 ```powershell
+Invoke-RestMethod http://localhost:8080/health
 Invoke-RestMethod http://localhost:3001/health
-```
-
-Debe responder `{ "status": "ok" }`. La respuesta comprueba además la conexión
-a PostgreSQL.
-
-### Probar registro, login y JWT
-
-```powershell
-$baseUrl = "http://localhost:3001"
-$body = @{ email = "demo@example.com"; password = "Password123!" } | ConvertTo-Json
-
-# Registro: 201 y datos públicos del usuario
-$user = Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/register" `
-  -ContentType "application/json" -Body $body
-$user
-
-# Registro duplicado: 409
-try {
-  Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/register" `
-    -ContentType "application/json" -Body $body
-} catch {
-  [int]$_.Exception.Response.StatusCode
-}
-
-# Login correcto: devuelve un token
-$login = Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/login" `
-  -ContentType "application/json" -Body $body
-$login.token
-
-# Login incorrecto: 401 con mensaje genérico
-$badLoginBody = @{ email = "demo@example.com"; password = "incorrecta" } | ConvertTo-Json
-try {
-  Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/login" `
-    -ContentType "application/json" -Body $badLoginBody
-} catch {
-  [int]$_.Exception.Response.StatusCode
-}
-
-# GET /auth/me sin token: 401
-try {
-  Invoke-RestMethod -Uri "$baseUrl/auth/me"
-} catch {
-  [int]$_.Exception.Response.StatusCode
-}
-
-# GET /auth/me con token: devuelve id, email y plan
-$headers = @{ Authorization = "Bearer $($login.token)" }
-Invoke-RestMethod -Uri "$baseUrl/auth/me" -Headers $headers
-```
-
-## Fase 3: url-service
-
-El url-service crea y administra enlaces usando PostgreSQL (`urls_db`) y Redis.
-Los enlaces del plan free expiran según `DEFAULT_TTL_SECONDS` (30 días por
-defecto); el plan premium no expira si no se envía `ttlSeconds`. El límite free
-por defecto es de cinco creaciones por minuto. Los valores se configuran en
-`.env`.
-
-### Levantar url-service
-
-Desde la raíz del proyecto:
-
-```powershell
-docker compose up -d --build url-service
-docker compose ps
 Invoke-RestMethod http://localhost:3002/health
-```
-
-Compose espera a que PostgreSQL y Redis estén saludables. El servicio se
-publica solo en `127.0.0.1:3002`; la migración de `urls_db` se ejecuta al
-arrancar.
-
-### Probar propiedad, administración y rate limit
-
-Este ejemplo crea dos usuarios de prueba vía auth-service. Usa un propietario
-nuevo para que el límite inicial de cinco enlaces no esté consumido:
-
-```powershell
-$authUrl = "http://localhost:3001"
-$urlBase = "http://localhost:3002"
-$suffix = [guid]::NewGuid().ToString("N")
-$ownerEmail = "owner-$suffix@example.com"
-$otherEmail = "other-$suffix@example.com"
-$password = "Password123!"
-
-foreach ($email in @($ownerEmail, $otherEmail)) {
-  $body = @{ email = $email; password = $password } | ConvertTo-Json
-  Invoke-RestMethod -Method Post -Uri "$authUrl/auth/register" `
-    -ContentType "application/json" -Body $body | Out-Null
-}
-
-$ownerLogin = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
-  -ContentType "application/json" `
-  -Body (@{ email = $ownerEmail; password = $password } | ConvertTo-Json)
-$otherLogin = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
-  -ContentType "application/json" `
-  -Body (@{ email = $otherEmail; password = $password } | ConvertTo-Json)
-$ownerHeaders = @{ Authorization = "Bearer $($ownerLogin.token)" }
-$otherHeaders = @{ Authorization = "Bearer $($otherLogin.token)" }
-
-# Crear con token; devuelve code, shortUrl, longUrl y expiresAt
-$createBody = @{ url = "https://example.com/campaign"; campaign = "demo" } | ConvertTo-Json
-$link = Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
-  -Headers $ownerHeaders -ContentType "application/json" -Body $createBody
-$link
-
-# Crear sin token: espera 401
-try {
-  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
-    -ContentType "application/json" -Body $createBody
-} catch {
-  [int]$_.Exception.Response.StatusCode
-}
-
-# Listar y consultar detalle como dueño
-Invoke-RestMethod -Uri "$urlBase/links?limit=20&offset=0" -Headers $ownerHeaders
-Invoke-RestMethod -Uri "$urlBase/links/$($link.code)" -Headers $ownerHeaders
-
-# Consultar el enlace con otro usuario: espera 404
-try {
-  Invoke-RestMethod -Uri "$urlBase/links/$($link.code)" -Headers $otherHeaders
-} catch {
-  [int]$_.Exception.Response.StatusCode
-}
-
-# Desactivar y reactivar
-Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
-  -Headers $ownerHeaders -ContentType "application/json" `
-  -Body (@{ active = $false } | ConvertTo-Json)
-Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
-  -Headers $ownerHeaders -ContentType "application/json" `
-  -Body (@{ active = $true } | ConvertTo-Json)
-
-# Verificar que Redis contiene el destino y un TTL positivo
-docker compose exec redis redis-cli GET "url:$($link.code)"
-docker compose exec redis redis-cli TTL "url:$($link.code)"
-
-# Eliminar el enlace: espera 204; la clave Redis queda borrada
-Invoke-RestMethod -Method Delete -Uri "$urlBase/links/$($link.code)" `
-  -Headers $ownerHeaders
-docker compose exec redis redis-cli GET "url:$($link.code)"
-
-# El primer enlace ya consumió 1 de 5. Crear 4 más debe pasar; el siguiente da 429.
-for ($i = 0; $i -lt 4; $i++) {
-  $body = @{ url = "https://example.com/rate-test/$i" } | ConvertTo-Json
-  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
-    -Headers $ownerHeaders -ContentType "application/json" -Body $body | Out-Null
-}
-$lastBody = @{ url = "https://example.com/rate-test/blocked" } | ConvertTo-Json
-try {
-  Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
-    -Headers $ownerHeaders -ContentType "application/json" -Body $lastBody
-} catch {
-  [int]$_.Exception.Response.StatusCode
-  $_.Exception.Response.Headers["Retry-After"]
-}
-```
-
-## Fase 4: redirect-service
-
-El redirect-service sirve las redirecciones públicas leyendo únicamente Redis.
-Tras una respuesta 302 publica el evento de clic sin esperar la escritura en el
-stream `clicks:stream`. El evento incluye código, timestamp, país y dispositivo;
-no almacena la IP. `TRUST_PROXY` queda desactivado por defecto y solo debe
-activarse detrás de un proxy confiable.
-
-### Levantar y comprobar
-
-```powershell
-docker compose up -d --build redirect-service
-docker compose ps
 Invoke-RestMethod http://localhost:3003/health
-```
-
-### Probar redirección, errores y stream
-
-Usa un usuario nuevo si necesitas crear otro enlace (límite free: cinco por
-minuto). Estas instrucciones suponen que `url-service` y `auth-service` ya
-están levantados:
-
-```powershell
-$authUrl = "http://localhost:3001"
-$urlBase = "http://localhost:3002"
-$redirectBase = "http://localhost:3003"
-$email = "redirect-$([guid]::NewGuid().ToString('N'))@example.com"
-$password = "Password123!"
-$authBody = @{ email = $email; password = $password } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri "$authUrl/auth/register" `
-  -ContentType "application/json" -Body $authBody | Out-Null
-$login = Invoke-RestMethod -Method Post -Uri "$authUrl/auth/login" `
-  -ContentType "application/json" -Body $authBody
-$headers = @{ Authorization = "Bearer $($login.token)" }
-$linkBody = @{ url = "https://example.com/redirect-test" } | ConvertTo-Json
-$link = Invoke-RestMethod -Method Post -Uri "$urlBase/links" `
-  -Headers $headers -ContentType "application/json" -Body $linkBody
-
-# No seguir redirecciones: espera HTTP/1.1 302 y Location correcto.
-curl.exe --include "$redirectBase/$($link.code)"
-
-# Código base62 válido pero inexistente: 404.
-curl.exe --include "$redirectBase/zzzzzz"
-
-# Formato inválido: 404 sin consultar Redis.
-curl.exe --include "$redirectBase/not-valid!"
-
-# Espera un momento para que se escriba el evento de forma asíncrona.
-Start-Sleep -Milliseconds 200
-docker compose exec redis redis-cli XLEN clicks:stream
-docker compose exec redis redis-cli XRANGE clicks:stream - + COUNT 5
-
-# Desactivar quita la clave Redis y la redirección pasa a 404 inmediatamente.
-Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
-  -Headers $headers -ContentType "application/json" `
-  -Body (@{ active = $false } | ConvertTo-Json)
-curl.exe --include "$redirectBase/$($link.code)"
-```
-
-Para comprobar la latencia local de 200 redirecciones sin seguir los 302:
-reactiva el enlace después de la prueba de desactivación anterior:
-
-```powershell
-Invoke-RestMethod -Method Patch -Uri "$urlBase/links/$($link.code)" `
-  -Headers $headers -ContentType "application/json" `
-  -Body (@{ active = $true } | ConvertTo-Json) | Out-Null
-$code = $link.code
-$handler = [System.Net.Http.HttpClientHandler]::new()
-$handler.AllowAutoRedirect = $false
-$client = [System.Net.Http.HttpClient]::new($handler)
-$watch = [System.Diagnostics.Stopwatch]::StartNew()
-1..200 | ForEach-Object {
-  $response = $client.GetAsync("$redirectBase/$code").GetAwaiter().GetResult()
-  $response.Dispose()
-}
-$watch.Stop()
-$client.Dispose()
-"200 solicitudes: $([math]::Round($watch.Elapsed.TotalMilliseconds, 2)) ms total; " +
-"$([math]::Round($watch.Elapsed.TotalMilliseconds / 200, 2)) ms promedio"
-```
-
-## Fase 5: analytics-service
-
-El analytics-service consume `clicks:stream` con el grupo `analytics`, agrega
-contadores en Redis y expone estadísticas/reportes autenticados. Para iniciar:
-
-```powershell
-docker compose up -d --build analytics-service
-docker compose ps
 Invoke-RestMethod http://localhost:3004/health
 ```
 
-El servicio usa el usuario PostgreSQL de solo lectura `analytics_reader`.
-`postgres/init/02-analytics-readonly.sh` lo crea en una instalación nueva y
-concede `SELECT` sobre las tablas existentes y futuras de `urls_db`. Los scripts
-de inicialización de PostgreSQL solo se ejecutan al crear el volumen por primera
-vez. Si ya tenías el volumen de las fases anteriores, aplica el mismo script
-una vez. Recrear el contenedor actualiza el montaje del script y su variable de
-entorno; conserva el volumen de datos:
+El endpoint del gateway es estático; verifica también los healthchecks de cada servicio.
+
+Verifica las dos bases y Redis:
 
 ```powershell
-docker compose up -d --force-recreate postgres
-do {
-  Start-Sleep -Seconds 1
-  docker compose exec -T postgres pg_isready -U url_admin -d urls_db | Out-Null
-} until ($LASTEXITCODE -eq 0)
-docker compose exec postgres sh /docker-entrypoint-initdb.d/02-analytics-readonly.sh
-docker compose restart analytics-service
-```
-
-`ANALYTICS_DB_URL` debe usar la contraseña de `ANALYTICS_DB_PASSWORD`; ambos
-valores están en `.env`. El pool también inicia transacciones en modo de solo
-lectura.
-
-### Probar clics, propiedad y reportes
-
-Se asume que auth-service, url-service y redirect-service ya están levantados.
-Los comandos generan usuarios únicos para que la prueba se pueda repetir:
-
-```powershell
-$authUrl = "http://localhost:3001"
-$urlBase = "http://localhost:3002"
-$redirectBase = "http://localhost:3003"
-$analyticsBase = "http://localhost:3004"
-$suffix = [guid]::NewGuid().ToString("N")
-$password = "Password123!"
-$ownerEmail = "analytics-owner-$suffix@example.com"
-$otherEmail = "analytics-other-$suffix@example.com"
-
-foreach ($email in @($ownerEmail, $otherEmail)) {
-  $body = @{ email = $email; password = $password } | ConvertTo-Json -Compress
-  curl.exe -sS -X POST "$authUrl/auth/register" `
-    -H "Content-Type: application/json" --data-raw $body | Out-Null
-}
-
-$ownerBody = @{ email = $ownerEmail; password = $password } | ConvertTo-Json -Compress
-$otherBody = @{ email = $otherEmail; password = $password } | ConvertTo-Json -Compress
-$ownerLogin = curl.exe -sS -X POST "$authUrl/auth/login" `
-  -H "Content-Type: application/json" --data-raw $ownerBody | ConvertFrom-Json
-$otherLogin = curl.exe -sS -X POST "$authUrl/auth/login" `
-  -H "Content-Type: application/json" --data-raw $otherBody | ConvertFrom-Json
-$ownerHeaders = @("-H", "Authorization: Bearer $($ownerLogin.token)")
-$otherHeaders = @("-H", "Authorization: Bearer $($otherLogin.token)")
-
-# Crear el enlace con campaña demo y guardar su código.
-$linkBody = @{ url = "https://example.com/analytics-one"; campaign = "demo" } |
-  ConvertTo-Json -Compress
-$link = curl.exe -sS -X POST "$urlBase/links" @ownerHeaders `
-  -H "Content-Type: application/json" --data-raw $linkBody | ConvertFrom-Json
-$link
-
-# Generar diez redirecciones HTTP 302 sin seguirlas.
-1..10 | ForEach-Object {
-  curl.exe -sS -o NUL -w "%{http_code}`n" `
-    -H "User-Agent: analytics-test" "$redirectBase/$($link.code)"
-}
-Start-Sleep -Seconds 2
-
-# El total debe ser 10; byDay incluye hoy en UTC. En local se espera XX/unknown.
-$stats = curl.exe -sS "$analyticsBase/stats/$($link.code)" @ownerHeaders |
-  ConvertFrom-Json
-$stats | ConvertTo-Json -Depth 5
-(Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
-
-# Otro usuario obtiene 404 y una llamada sin token obtiene 401.
-curl.exe -sS -o NUL -w "HTTP %{http_code}`n" `
-  "$analyticsBase/stats/$($link.code)" @otherHeaders
-curl.exe -sS -o NUL -w "HTTP %{http_code}`n" `
-  "$analyticsBase/stats/$($link.code)"
-
-# Segundo enlace de la misma campaña y cinco clics adicionales.
-$secondBody = @{ url = "https://example.com/analytics-two"; campaign = "demo" } |
-  ConvertTo-Json -Compress
-$secondLink = curl.exe -sS -X POST "$urlBase/links" @ownerHeaders `
-  -H "Content-Type: application/json" --data-raw $secondBody | ConvertFrom-Json
-1..5 | ForEach-Object {
-  curl.exe -sS -o NUL -w "%{http_code}`n" `
-    -H "User-Agent: analytics-test" "$redirectBase/$($secondLink.code)"
-}
-Start-Sleep -Seconds 2
-
-# La campaña debe sumar 15 clics y listar dos enlaces; el topLinks los ordena.
-curl.exe -sS "$analyticsBase/reports/campaigns" @ownerHeaders |
-  ConvertFrom-Json | ConvertTo-Json -Depth 5
-curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
-  ConvertFrom-Json | ConvertTo-Json -Depth 5
-
-# Reiniciar no debe alterar los 15 ya contabilizados ni perder clics nuevos.
-$beforeRestart = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
-  ConvertFrom-Json
-docker compose restart analytics-service
-do {
-  Start-Sleep -Seconds 1
-  try {
-    $health = Invoke-RestMethod "$analyticsBase/health"
-  } catch {
-    $health = $null
-  }
-} until ($health.status -eq "ok")
-$afterRestart = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
-  ConvertFrom-Json
-"Antes: $($beforeRestart.total); después del reinicio: $($afterRestart.total)"
-
-curl.exe -sS -o NUL -w "%{http_code}`n" `
-  -H "User-Agent: analytics-test" "$redirectBase/$($link.code)"
-do {
-  Start-Sleep -Milliseconds 300
-  $afterNewClick = curl.exe -sS "$analyticsBase/reports/campaigns/demo" @ownerHeaders |
-    ConvertFrom-Json
-} until ($afterNewClick.total -eq ($beforeRestart.total + 1))
-"Después del clic nuevo: $($afterNewClick.total) (esperado: 16)"
-
-# El grupo debe quedar con cero pendientes; muestra también las claves de enlace.
-docker compose exec redis redis-cli XINFO GROUPS clicks:stream
-docker compose exec redis redis-cli XPENDING clicks:stream analytics
-docker compose exec redis redis-cli KEYS "clicks:*"
-```
-
-Las diez primeras respuestas de redirección y las cinco siguientes deben ser
-`302`; las respuestas de propiedad deben ser `404` para el otro usuario y `401`
-sin token. El reporte de `demo` debe mostrar total `15`, dos enlaces y el clic
-adicional tras el reinicio elevarlo a `16`. En localhost se esperan el país
-`XX` y dispositivo `unknown`. `XINFO GROUPS` debe mostrar `pending` en `0`;
-`XPENDING` debe indicar cero eventos sin confirmar.
-
-La escritura de contadores y la marca `analytics:processed:<id-del-stream>` se
-hacen en una misma transacción Redis con `WATCH/MULTI`. La marca dura siete días:
-si el proceso cae después de contar pero antes de `XACK`, el reintento detecta la
-marca, no incrementa otra vez y confirma el mensaje. El consumidor reclama los
-pendientes al arrancar; si falla un evento, queda pendiente y el error se
-registra. Los contadores no tienen TTL.
-
-### Verificar las bases y Redis
-
-```powershell
-docker compose exec postgres psql -U url_admin -d postgres -c "SELECT datname FROM pg_database WHERE datname IN ('auth_db', 'urls_db') ORDER BY datname;"
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "SELECT datname FROM pg_database WHERE datname IN (''auth_db'', ''urls_db'') ORDER BY datname;"'
 docker compose exec redis redis-cli ping
 ```
 
-La consulta debe incluir `auth_db` y `urls_db`; Redis debe responder `PONG`.
-La migración se ejecuta idempotentemente al iniciar auth-service.
+La primera consulta debe listar `auth_db` y `urls_db`; Redis debe responder `PONG`. Las migraciones de auth-service y url-service se ejecutan al iniciar. Los scripts de `postgres/init` se ejecutan solo al crear el volumen por primera vez; para un volumen previo, sigue las instrucciones de `load-tests/README.md` o recrea explícitamente el entorno si puedes perder sus datos.
 
-### Detener
-
-```powershell
-docker compose down
-```
-
-Para borrar también los datos persistidos (acción irreversible):
+Si el volumen ya existía y el rol de analítica todavía no se había creado, aplica el script de inicialización montado en PostgreSQL:
 
 ```powershell
-docker compose down --volumes
+docker compose exec postgres sh /docker-entrypoint-initdb.d/02-analytics-readonly.sh
 ```
 
-## Fase 6: gateway Nginx
+RedisInsight queda disponible en `http://localhost:5540`; configura la conexión a Redis con host `redis` dentro de Docker, o `localhost` desde el host.
 
-Nginx Alpine es el punto de entrada unificado en `http://localhost:8080`. El
-gateway espera los healthchecks de los cuatro servicios. Conserva las rutas
-originales de auth, links, stats y reports, y envía los códigos cortos al
-redirect-service. El servicio de redirección confía en los encabezados del
-gateway; Nginx reemplaza `X-Forwarded-For` con la IP del cliente y aplica
-`10 r/s` con ráfaga de `20` a `/auth/*`.
+### Prueba de extremo a extremo por el gateway
 
-### Levantar y comprobar
-
-Desde la raíz del proyecto:
+Este ejemplo registra un usuario nuevo, crea un enlace de campaña, comprueba el 302 y consulta las estadísticas. No sigue automáticamente la redirección:
 
 ```powershell
-docker compose up -d gateway
-docker compose ps
-Invoke-RestMethod http://localhost:8080/health
+$base = "http://localhost:8080"
+$suffix = [guid]::NewGuid().ToString("N")
+$email = "demo-$suffix@example.com"
+$password = "DemoPassword123!"
+$body = @{ email = $email; password = $password } | ConvertTo-Json
+
+Invoke-RestMethod -Method Post -Uri "$base/auth/register" `
+  -ContentType "application/json" -Body $body
+$login = Invoke-RestMethod -Method Post -Uri "$base/auth/login" `
+  -ContentType "application/json" -Body $body
+$headers = @{ Authorization = "Bearer $($login.token)" }
+
+$linkBody = @{ url = "https://example.com/campaign"; campaign = "demo" } | ConvertTo-Json
+$link = Invoke-RestMethod -Method Post -Uri "$base/links" `
+  -Headers $headers -ContentType "application/json" -Body $linkBody
+$link
+
+# Responde 302 y muestra la cabecera Location, sin seguirla.
+curl.exe --include "$base/$($link.code)"
+
+# Espera el consumo asíncrono y consulta estadísticas e informe de campaña.
+Start-Sleep -Seconds 2
+Invoke-RestMethod -Uri "$base/stats/$($link.code)" -Headers $headers
+Invoke-RestMethod -Uri "$base/reports/campaigns/demo" -Headers $headers
+
+# Desactivar quita el mapeo Redis; luego se puede borrar el registro.
+Invoke-RestMethod -Method Patch -Uri "$base/links/$($link.code)" `
+  -Headers $headers -ContentType "application/json" `
+  -Body (@{ active = $false } | ConvertTo-Json)
+Invoke-RestMethod -Method Delete -Uri "$base/links/$($link.code)" -Headers $headers
 ```
 
-Compose levanta los cuatro servicios requeridos si aún no están activos. La
-respuesta de health debe ser `{ "status": "ok" }`. Usa `http://localhost:8080`
-como base URL para crear enlaces; el `shortUrl` generado debe apuntar al gateway.
+Para comprobar directamente cada servicio, Compose permite levantarlo con sus dependencias:
 
-Para comprobar la protección de `/auth/login`, envía varias solicitudes
-consecutivas desde la misma IP y observa respuestas `429` después de consumir
-la ráfaga. Para probar GeoIP localmente, cambia temporalmente en
-`gateway/nginx.conf` el valor de `X-Forwarded-For` de `$remote_addr` a
-`$http_x_forwarded_for`, recrea el gateway y envía un encabezado con una IP
-pública conocida. Restaura `$remote_addr` al terminar: no habilites el
-encabezado entrante en un entorno accesible a terceros.
+```powershell
+docker compose up -d --build auth-service
+docker compose up -d --build url-service
+docker compose up -d --build redirect-service
+docker compose up -d --build analytics-service
+docker compose logs -f auth-service url-service redirect-service analytics-service
+```
+
+Para detener contenedores sin borrar datos: `docker compose down`. Para reiniciar el entorno desde cero:
+
+```powershell
+docker compose down -v
+```
+
+**Advertencia:** `down -v` elimina los volúmenes de PostgreSQL, Redis y RedisInsight, incluyendo datos, enlaces y estadísticas; es una operación destructiva.
+
+## 10. Pruebas de carga (k6)
+
+Las instrucciones completas, requisitos de red, variables y comandos están en [load-tests/README.md](./load-tests/README.md). En resumen: levanta el gateway, determina la red de Compose y ejecuta los scripts en la imagen `grafana/k6` conectada a esa red. Los escenarios cubren rate limit de auth, creación, redirecciones y consistencia de analítica.
+
+Resultados registrados en este equipo:
+
+| Escenario | Resultado |
+|---|---|
+| `auth-ratelimit` | 70 respuestas 401 y 431 respuestas 429; servicio disponible tras la ráfaga |
+| `create-links` | 5 respuestas 201 y 5 respuestas 429 con Retry-After |
+| `analytics-check` | resultado pendiente de registrar |
+| `redirect`, 100 req/s | resultado pendiente de registrar |
+| `redirect`, `MAX_RATE=500` | p95 = 36.65 ms, p99 = 1.36 s (umbral p99 no cumplido; pico aislado), 0% de fallos, 0 iteraciones descartadas |
+| `redirect`, `MAX_RATE=1000` | p95 = 14.39 ms, p99 = 38 ms, 0% de fallos, 0 descartadas, 41 092 redirecciones correctas; cumple todos los umbrales |
+| `redirect`, `MAX_RATE=2000` | p95 = 301 ms, p99 = 7.24 s, 1.30% de fallos, 8008 iteraciones descartadas; el sistema se satura |
+
+La capacidad sostenida medida en este equipo es de aproximadamente **1000 req/s**. El p99 de 1.36 s en la corrida de 500 req/s fue una anomalía puntual que no se reprodujo en la corrida de 1000 req/s.
+
+La medición no representa un entorno de producción: el generador k6, gateway, servicios, Redis y PostgreSQL compartieron una sola máquina, con Docker limitado a unos 2.7 GB de RAM. Los umbrales y la capacidad dependen del hardware, la configuración de Docker/WSL y la carga concurrente.
+
+## 11. Limitaciones y trabajo futuro
+
+- Los JWT duran una hora y no hay refresh tokens.
+- El secreto JWT es simétrico y compartido; una alternativa para despliegues con mayor separación de confianza es firmar con clave privada y validar con clave pública.
+- En localhost, GeoIP suele devolver país `XX`; se necesita una IP pública observada correctamente a través del gateway para obtener país.
+- Los contadores de clics y campañas no expiran. Las marcas de idempotencia sí expiran a los siete días; el stream se recorta aproximadamente a su longitud máxima configurada.
+- El frontend React no está implementado; `frontend/` solo contiene el marcador de carpeta.
+- Para escalar redirecciones, ejecutar varias réplicas de redirect-service detrás de Nginx y ajustar conexiones/recursos; para Redis, evaluar cluster o réplicas de lectura según el patrón de escrituras. Revisar la retención del stream y los consumidores antes de aumentar carga.
+
+## 12. Estructura del repositorio
+
+```text
+.
+├── .github/                       # Instrucciones del repositorio para Copilot
+├── auth-service/                  # Registro, login y JWT
+│   ├── src/                       # API y acceso a auth_db
+│   │   ├── migrations/            # Esquema de usuarios
+│   │   └── routes/                # Rutas de autenticación
+│   ├── Dockerfile                 # Imagen del servicio
+│   └── package.json               # Dependencias y comandos
+├── analytics-service/             # Consumidor de eventos, estadísticas y reportes
+│   ├── src/                       # Worker, rutas, agregaciones y acceso a datos
+│   │   └── routes/                # Endpoints de estadísticas y reportes
+│   ├── Dockerfile                 # Imagen del servicio
+│   └── package.json               # Dependencias y comandos
+├── frontend/                      # Reservado para frontend; no implementado
+├── gateway/                       # Configuración de Nginx
+│   └── nginx.conf                # Enrutamiento y rate limit de auth
+├── load-tests/                    # Escenarios k6 e instrucciones
+│   └── lib/                       # Helpers compartidos por escenarios
+├── postgres/
+│   └── init/                      # Creación de bases y rol de analítica
+├── redirect-service/              # Resolución de códigos y publicación de clics
+│   ├── src/                       # API rápida, Redis y eventos
+│   ├── Dockerfile                 # Imagen del servicio
+│   └── package.json               # Dependencias y comandos
+├── url-service/                   # Gestión de enlaces y rate limit
+│   ├── src/                       # Rutas, Redis y generación de códigos
+│   │   ├── migrations/            # Esquema de enlaces
+│   │   └── routes/                # CRUD de enlaces
+│   ├── Dockerfile                 # Imagen del servicio
+│   └── package.json               # Dependencias y comandos
+├── .env.example                   # Plantilla de configuración local
+├── .gitignore                     # Exclusiones de Git
+├── docker-compose.yml             # Servicios, redes, puertos y volúmenes
+└── README.md                      # Documentación de entrega
+```
+
+### Observaciones sobre diferencias entre el diseño y el código
+
+- `CLICK_STREAM_KEY` permite cambiar el stream del productor, pero el consumidor de analytics usa el nombre fijo `clicks:stream`. Si se modifica esa variable, productor y consumidor dejarían de coincidir.
+- `GET /health` del gateway responde directamente desde Nginx y no verifica los servicios dependientes; sus healthchecks se consultan por separado y Compose los usa para ordenar el arranque.
+- Aunque el gateway es el punto de entrada recomendado, Compose también publica cada puerto de servicio en `127.0.0.1` para pruebas locales.
+- Los cuatro Dockerfiles de servicios declaran el usuario no root `node`. Compose no fija explícitamente un usuario para los contenedores de infraestructura.
+- Las tablas de enlaces no tienen una relación de clave foránea con los usuarios porque están en bases distintas; la propiedad se valida en las consultas de la API.
