@@ -338,7 +338,7 @@ La medición no representa un entorno de producción: el generador k6, gateway, 
 
 ## Frontend
 
-Para iniciar la interfaz en desarrollo:
+Inicia la interfaz desde la carpeta `frontend`:
 
 ```powershell
 cd frontend
@@ -346,9 +346,11 @@ npm install
 npm run dev
 ```
 
-Abre http://localhost:5173. La aplicación incluye registro e inicio de sesión, gestión de enlaces, estadísticas por enlace y reportes por campaña. La URL del gateway se configura con `VITE_GATEWAY_URL`; consulta `frontend/.env.example` para el valor local.
+Abre http://localhost:5173. Incluye registro, inicio de sesión, enlaces, estadísticas por enlace y reportes por campaña. La URL del gateway se configura con `VITE_GATEWAY_URL` en `frontend/.env.example`.
 
-El JWT se guarda en `sessionStorage` y se elimina al cerrar sesión o cuando una ruta protegida devuelve 401. Al cerrar la pestaña, la sesión también termina. Este almacenamiento reduce la persistencia frente a `localStorage`, pero no protege contra ataques XSS; evita ejecutar código no confiable en el origen de la aplicación.
+El JWT se guarda en `sessionStorage`, se elimina al cerrar sesión o recibir 401 y desaparece al cerrar la pestaña. Este almacenamiento no protege frente a XSS; evita ejecutar contenido no confiable en el origen de la aplicación.
+
+Para las reglas de validación, TTL, planes y pruebas manuales, consulta [docs/FRONTEND-NOTAS.md](./docs/FRONTEND-NOTAS.md).
 
 ## 11. Limitaciones y trabajo futuro
 

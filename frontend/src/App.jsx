@@ -12,6 +12,31 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  BarChart3,
+  CheckCircle2,
+  Clock3,
+  Copy,
+  ExternalLink,
+  Info,
+  Link2,
+  LoaderCircle,
+  LockKeyhole,
+  LogOut,
+  Mail,
+  Pause,
+  Play,
+  Plus,
+  Tag,
+  Trash2,
+  ToggleLeft,
+  ToggleRight,
+  X,
+} from 'lucide-react';
+import {
   HashRouter,
   Link,
   Navigate,
@@ -23,9 +48,24 @@ import {
   useSearchParams,
 } from 'react-router-dom';
 import { api, clearToken, gatewayUrl, getToken, setToken, takeNotice } from './api.js';
+import { frontendConfig } from './config.js';
+import {
+  durationFromNow,
+  formatDuration,
+  normalizeCampaign,
+  normalizeEmail,
+  normalizeUrl,
+  ttlSeconds,
+  validateCampaign,
+  validateDays,
+  validateEmail,
+  validatePassword,
+  validateTtl,
+  validateUrl,
+} from './validation.js';
 
 const PAGE_LIMIT = 20;
-const CHART_COLORS = ['#4867e8', '#13a589', '#f39b45', '#d65777', '#805ad5', '#3581bd'];
+const CHART_COLORS = ['#154e59', '#657173', '#929a9a', '#b8bfbd', '#d5d9d7'];
 
 function ProtectedRoute({ children }) {
   return getToken() ? children : <Navigate to="/login" replace />;
@@ -39,10 +79,10 @@ function AppLayout({ children }) {
     <div className="app-shell">
       {showNav && (
         <nav className="top-nav">
-          <Link className="brand" to="/dashboard">Enlaces</Link>
-          <div className="nav-links">
-            <Link to="/dashboard">Mis enlaces</Link>
-            <Link to="/campaigns">Campañas</Link>
+          <Link className="brand" to="/dashboard"><Link2 size={19} aria-hidden="true" />Enlaces</Link>
+          <div className="nav-links" aria-label="Navegación principal">
+            <Link to="/dashboard"><Link2 size={16} aria-hidden="true" />Mis enlaces</Link>
+            <Link to="/campaigns"><BarChart3 size={16} aria-hidden="true" />Campañas</Link>
           </div>
         </nav>
       )}
@@ -56,9 +96,17 @@ function AuthPage({ mode }) {
   const isRegister = mode === 'register';
   const navigate = useNavigate();
   const location = useLocation();
+  const [values, setValues] = useState({ email: '', password: '' });
+  const [touched, setTouched] = useState({});
+  const [submitted, setSubmitted] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const fieldErrors = {
+    email: validateEmail(values.email),
+    password: validatePassword(values.password),
+  };
+  const hasErrors = Object.values(fieldErrors).some(Boolean);
 
   useEffect(() => {
     const nextNotice = takeNotice() || location.state?.notice;
@@ -67,11 +115,12 @@ function AuthPage({ mode }) {
 
   async function handleSubmit(event) {
     event.preventDefault();
+    setSubmitted(true);
+    if (hasErrors) return;
     setError('');
     setBusy(true);
-    const form = new FormData(event.currentTarget);
-    const email = String(form.get('email')).trim();
-    const password = String(form.get('password'));
+    const email = normalizeEmail(values.email);
+    const { password } = values;
 
     try {
       if (isRegister) {
@@ -88,7 +137,7 @@ function AuthPage({ mode }) {
   }
 
   return (
-    <section className="auth-card card">
+    <section className={`auth-card card ${isRegister ? 'register' : 'login'}`}>
       <div className="eyebrow">ACORTADOR DE URL</div>
       <h1>{isRegister ? 'Crea tu cuenta' : 'Bienvenido de nuevo'}</h1>
       <p className="muted">
@@ -97,23 +146,43 @@ function AuthPage({ mode }) {
       {notice && <div className="notice" role="status">{notice}</div>}
       {error && <ErrorMessage message={error} />}
       <form className="form-stack" onSubmit={handleSubmit}>
-        <label>
-          Correo electrónico
-          <input name="email" type="email" autoComplete="email" required maxLength="254" />
-        </label>
-        <label>
-          Contraseña
+        <label htmlFor="auth-email">
+          <span className="field-label"><Mail size={15} aria-hidden="true" />Correo electrónico</span>
           <input
+            id="auth-email"
+            name="email"
+            type="text"
+            inputMode="email"
+            autoComplete="email"
+            value={values.email}
+            aria-invalid={Boolean((touched.email || submitted) && fieldErrors.email)}
+            aria-describedby="email-error"
+            onChange={(event) => setValues((current) => ({ ...current, email: event.target.value }))}
+            onBlur={() => setTouched((current) => ({ ...current, email: true }))}
+          />
+          {(touched.email || submitted) && fieldErrors.email && (
+            <FieldError id="email-error">{fieldErrors.email}</FieldError>
+          )}
+        </label>
+        <label htmlFor="auth-password">
+          <span className="field-label"><LockKeyhole size={15} aria-hidden="true" />Contraseña</span>
+          <input
+            id="auth-password"
             name="password"
             type="password"
             autoComplete={isRegister ? 'new-password' : 'current-password'}
-            minLength="8"
-            required
+            value={values.password}
+            aria-invalid={Boolean((touched.password || submitted) && fieldErrors.password)}
+            aria-describedby="password-error"
+            onChange={(event) => setValues((current) => ({ ...current, password: event.target.value }))}
+            onBlur={() => setTouched((current) => ({ ...current, password: true }))}
           />
-          {isRegister && <span className="field-hint">Debe tener al menos 8 caracteres.</span>}
+          {(touched.password || submitted) && fieldErrors.password && (
+            <FieldError id="password-error">{fieldErrors.password}</FieldError>
+          )}
         </label>
-        <button className="button primary full-width" type="submit" disabled={busy}>
-          {busy ? 'Procesando…' : isRegister ? 'Crear cuenta' : 'Iniciar sesión'}
+        <button className="button primary full-width" type="submit" disabled={busy || hasErrors}>
+          {busy ? <><LoaderCircle className="spin" size={17} />Procesando…</> : isRegister ? 'Crear cuenta' : 'Iniciar sesión'}
         </button>
       </form>
       <p className="auth-switch">
@@ -127,16 +196,64 @@ function AuthPage({ mode }) {
 }
 
 function ErrorMessage({ message }) {
-  return <div className="alert error" role="alert">{message}</div>;
+  return <div className="alert error" role="alert"><AlertCircle size={17} aria-hidden="true" />{message}</div>;
 }
 
 function Loading({ children = 'Cargando…' }) {
-  return <div className="state-box" role="status">{children}</div>;
+  return <div className="state-box" role="status"><LoaderCircle className="spin" size={20} aria-hidden="true" />{children}</div>;
+}
+
+function FieldError({ id, children }) {
+  return <span className="field-error" id={id} role="alert" aria-live="polite">
+    <AlertCircle size={14} aria-hidden="true" />{children}
+  </span>;
+}
+
+function PlanLimitTooltip({ plan }) {
+  const limit = plan === 'premium' ? frontendConfig.rateLimitPremium : frontendConfig.rateLimitFree;
+  const period = frontendConfig.rateLimitWindowSeconds === 60
+    ? 'por minuto'
+    : `cada ${frontendConfig.rateLimitWindowSeconds} s`;
+  const tooltip = `Límite: ${limit} enlaces ${period}.`;
+  return (
+    <span className="plan-tooltip">
+      <button className="icon-button plan-info" type="button" aria-label={tooltip} title={tooltip} data-tooltip={tooltip}>
+        <Info size={15} aria-hidden="true" />
+      </button>
+    </span>
+  );
+}
+
+function ExpiryLabel({ expiresAt, now }) {
+  if (!expiresAt) return <span className="expiry-state permanent"><CheckCircle2 size={14} />Sin expiración</span>;
+  const date = new Date(expiresAt);
+  const remainingMs = date.getTime() - now;
+  if (remainingMs <= 0) return (
+    <span className="expiry-state expired"><AlertCircle size={14} />Expirado · {date.toLocaleString()}</span>
+  );
+
+  const remaining = remainingMs >= 24 * 60 * 60 * 1000
+    ? `${Math.floor(remainingMs / (24 * 60 * 60 * 1000))} días`
+    : remainingMs >= 60 * 60 * 1000
+      ? `${Math.floor(remainingMs / (60 * 60 * 1000))} horas`
+      : remainingMs >= 60 * 1000
+        ? `${Math.floor(remainingMs / (60 * 1000))} minutos`
+        : 'menos de 1 minuto';
+  return (
+    <span className="expiry-state upcoming">
+      <Clock3 size={14} />{date.toLocaleString()}<small>vence en {remaining}</small>
+    </span>
+  );
 }
 
 function Dashboard() {
   const navigate = useNavigate();
   const [user, setUser] = useState(null);
+  const [createValues, setCreateValues] = useState({ url: '', campaign: '', ttl: '' });
+  const [ttlUnit, setTtlUnit] = useState('days');
+  const [noExpiry, setNoExpiry] = useState(false);
+  const [touched, setTouched] = useState({});
+  const [submitted, setSubmitted] = useState(false);
   const [links, setLinks] = useState([]);
   const [offset, setOffset] = useState(0);
   const [loadingUser, setLoadingUser] = useState(true);
@@ -147,7 +264,24 @@ function Dashboard() {
   const [busy, setBusy] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const [confirmDelete, setConfirmDelete] = useState('');
+  const [expiryNow, setExpiryNow] = useState(Date.now());
+  const plan = user?.plan ?? 'free';
+  const createErrors = {
+    url: validateUrl(createValues.url),
+    campaign: validateCampaign(createValues.campaign),
+    ttl: noExpiry && plan === 'premium' ? '' : validateTtl(createValues.ttl, ttlUnit, plan),
+  };
+  const hasCreateErrors = Object.values(createErrors).some(Boolean);
+  const previewTtl = noExpiry && plan === 'premium'
+    ? null
+    : createValues.ttl === ''
+      ? (plan === 'free' ? frontendConfig.defaultTtlSeconds : null)
+      : createErrors.ttl ? null : ttlSeconds(createValues.ttl, ttlUnit);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => setExpiryNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const loadLinks = useCallback(async (nextOffset) => {
     setLoadingLinks(true);
     setPageError('');
@@ -180,32 +314,27 @@ function Dashboard() {
 
   async function handleCreate(event) {
     event.preventDefault();
+    setSubmitted(true);
+    if (hasCreateErrors) return;
     setCreateError('');
     setCreated(null);
     setBusy(true);
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const url = String(form.get('url')).trim();
-    const campaign = String(form.get('campaign')).trim();
-    const ttlInput = String(form.get('ttlSeconds')).trim();
+    const url = normalizeUrl(createValues.url);
+    const campaign = normalizeCampaign(createValues.campaign);
 
     try {
-      const parsedUrl = new URL(url);
-      if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-        throw new Error('La URL debe comenzar con http:// o https://.');
-      }
       const data = { url };
       if (campaign) data.campaign = campaign;
-      if (ttlInput) {
-        const ttlSeconds = Number(ttlInput);
-        if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
-          throw new Error('El TTL debe ser un número entero positivo.');
-        }
-        data.ttlSeconds = ttlSeconds;
+      if (createValues.ttl && !(noExpiry && plan === 'premium')) {
+        data.ttlSeconds = ttlSeconds(createValues.ttl, ttlUnit);
       }
       const result = await api.createLink(data);
       setCreated(result);
-      formElement.reset();
+      setCreateValues({ url: '', campaign: '', ttl: '' });
+      setTouched({});
+      setSubmitted(false);
+      setNoExpiry(false);
+      setTtlUnit('days');
       await loadLinks(0);
     } catch (error) {
       setCreateError(error.message || 'No se pudo crear el enlace.');
@@ -264,10 +393,15 @@ function Dashboard() {
           {loadingUser ? <span className="muted">Cargando perfil…</span> : user && (
             <>
               <span className="user-email">{user.email}</span>
-              <span className={`plan-badge ${user.plan === 'premium' ? 'premium' : ''}`}>{user.plan}</span>
+              <span className="plan-summary">
+                <span className={`plan-badge ${user.plan === 'premium' ? 'premium' : ''}`}>
+                  {user.plan === 'premium' ? 'Premium' : 'Free'}
+                </span>
+                <PlanLimitTooltip plan={user.plan} />
+              </span>
             </>
           )}
-          <button className="button secondary" onClick={logout}>Cerrar sesión</button>
+          <button className="button secondary" onClick={logout}><LogOut size={16} />Cerrar sesión</button>
         </div>
       </header>
 
@@ -280,33 +414,112 @@ function Dashboard() {
             <div className="eyebrow">NUEVO</div>
             <h2>Crear enlace</h2>
           </div>
-          <span className="section-icon" aria-hidden="true">↗</span>
+          <span className="section-icon" aria-hidden="true"><Link2 size={20} /></span>
         </div>
         {createError && <ErrorMessage message={createError} />}
-        <form className="create-form" onSubmit={handleCreate}>
-          <label className="url-field">
-            URL larga
-            <input name="url" type="url" placeholder="https://ejemplo.com/mi-campana" required />
+        <form className="create-form" noValidate onSubmit={handleCreate}>
+          <label className="url-field" htmlFor="create-url">
+            <span className="field-label"><Link2 size={15} aria-hidden="true" />URL larga</span>
+            <input
+              id="create-url"
+              name="url"
+              type="text"
+              inputMode="url"
+              placeholder="https://ejemplo.com/mi-campana"
+              value={createValues.url}
+              aria-invalid={Boolean((touched.url || submitted) && createErrors.url)}
+              aria-describedby="url-error"
+              onChange={(event) => setCreateValues((current) => ({ ...current, url: event.target.value }))}
+              onBlur={() => setTouched((current) => ({ ...current, url: true }))}
+            />
+            {(touched.url || submitted) && createErrors.url && <FieldError id="url-error">{createErrors.url}</FieldError>}
           </label>
-          <label>
-            Campaña <span className="optional">(opcional)</span>
-            <input name="campaign" maxLength="200" placeholder="Campaña de verano" />
+          <label htmlFor="create-campaign">
+            <span className="field-label"><Tag size={15} aria-hidden="true" />Campaña <span className="optional">(opcional)</span></span>
+            <input
+              id="create-campaign"
+              name="campaign"
+              placeholder="Campaña de verano"
+              value={createValues.campaign}
+              aria-invalid={Boolean((touched.campaign || submitted) && createErrors.campaign)}
+              aria-describedby="campaign-error"
+              onChange={(event) => setCreateValues((current) => ({ ...current, campaign: event.target.value }))}
+              onBlur={() => setTouched((current) => ({ ...current, campaign: true }))}
+            />
+            {(touched.campaign || submitted) && createErrors.campaign && (
+              <FieldError id="campaign-error">{createErrors.campaign}</FieldError>
+            )}
           </label>
-          <label>
-            TTL en segundos <span className="optional">(opcional)</span>
-            <input name="ttlSeconds" type="number" min="1" step="1" placeholder="Sin especificar" />
-          </label>
-          <button className="button primary create-button" type="submit" disabled={busy}>
-            {busy ? 'Creando…' : 'Crear enlace'}
+          <div className="ttl-field">
+            <label htmlFor="create-ttl">
+              <span className="field-label"><Clock3 size={15} aria-hidden="true" />Tiempo de vida (TTL)</span>
+              <span className="ttl-input-row">
+                <input
+                  id="create-ttl"
+                  name="ttl"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="Predeterminado"
+                  value={createValues.ttl}
+                  disabled={noExpiry && plan === 'premium'}
+                  aria-invalid={Boolean((touched.ttl || submitted) && createErrors.ttl)}
+                  aria-describedby="ttl-error"
+                  onChange={(event) => setCreateValues((current) => ({ ...current, ttl: event.target.value }))}
+                  onBlur={() => setTouched((current) => ({ ...current, ttl: true }))}
+                />
+                <select
+                  value={ttlUnit}
+                  aria-label="Unidad del TTL"
+                  disabled={noExpiry && plan === 'premium'}
+                  onChange={(event) => setTtlUnit(event.target.value)}
+                  onBlur={() => setTouched((current) => ({ ...current, ttl: true }))}
+                >
+                  <option value="minutes">minutos</option>
+                  <option value="hours">horas</option>
+                  <option value="days">días</option>
+                  <option value="weeks">semanas</option>
+                  <option value="months">meses (30 días)</option>
+                </select>
+              </span>
+              {(touched.ttl || submitted) && createErrors.ttl && <FieldError id="ttl-error">{createErrors.ttl}</FieldError>}
+            </label>
+            {plan === 'premium' && (
+              <label className="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={noExpiry}
+                  onChange={(event) => setNoExpiry(event.target.checked)}
+                />
+                Sin expiración (premium)
+              </label>
+            )}
+            <p className="ttl-default">
+              {plan === 'free'
+                ? `Vacío: ${formatDuration(frontendConfig.defaultTtlSeconds)}`
+                : 'Vacío: sin expiración'}
+            </p>
+            {createErrors.ttl ? (
+              null
+            ) : previewTtl === null ? (
+              <p className="ttl-preview" aria-live="polite">Sin expiración</p>
+            ) : (
+              <p className="ttl-preview" aria-live="polite">
+                Expira el {durationFromNow(previewTtl).date}
+              </p>
+            )}
+          </div>
+          <button className="button primary create-button" type="submit" disabled={busy || hasCreateErrors || loadingUser || !user}>
+            {busy ? <><LoaderCircle className="spin" size={17} />Creando…</> : <><Plus size={17} />Crear enlace</>}
           </button>
         </form>
         {created && (
           <div className="created-link">
             <div>
-              <span className="field-hint">Tu nuevo enlace</span>
+              <span className="field-hint"><CheckCircle2 size={14} />Tu nuevo enlace</span>
               <a href={created.shortUrl} target="_blank" rel="noreferrer">{created.shortUrl}</a>
             </div>
-            <button className="button secondary" onClick={() => copyUrl(created.shortUrl)}>Copiar</button>
+            <button className="button secondary" onClick={() => copyUrl(created.shortUrl)}><Copy size={15} />Copiar</button>
           </div>
         )}
       </section>
@@ -322,7 +535,7 @@ function Dashboard() {
         {copyMessage && <p className="inline-status" role="status">{copyMessage}</p>}
         {loadingLinks ? <Loading /> : links.length === 0 ? (
           <div className="empty-state">
-            <div className="empty-icon">↗</div>
+            <div className="empty-icon"><Link2 size={20} aria-hidden="true" /></div>
             <h3>Aún no hay enlaces en esta página</h3>
             <p className="muted">{offset > 0 ? 'Vuelve a una página anterior.' : 'Crea tu primer enlace para comenzar.'}</p>
           </div>
@@ -341,54 +554,81 @@ function Dashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {links.map((link) => (
-                    <tr key={link.code}>
-                      <td><code>{link.code}</code></td>
-                      <td className="long-url" title={link.longUrl}>{link.longUrl}</td>
-                      <td>{link.campaign || <span className="muted">—</span>}</td>
-                      <td><span className={`status-badge ${link.active ? 'active' : 'inactive'}`}>
-                        {link.active ? 'Activo' : 'Inactivo'}
-                      </span></td>
-                      <td>{link.expiresAt ? new Date(link.expiresAt).toLocaleString() : 'Nunca'}</td>
-                      <td>
-                        <div className="table-actions">
-                          <a className="text-button" href={shortUrl(link.code)} target="_blank" rel="noreferrer">Abrir</a>
-                          <button className="text-button" onClick={() => copyUrl(shortUrl(link.code))}>Copiar</button>
-                          <Link className="text-button" to={`/links/${encodeURIComponent(link.code)}`}>Estadísticas</Link>
-                          <button className="text-button" onClick={() => toggleLink(link)}>
-                            {link.active ? 'Desactivar' : 'Activar'}
-                          </button>
-                          {confirmDelete === link.code ? (
-                            <span className="delete-confirm">
-                              ¿Eliminar?
-                              <button className="text-button danger-text" onClick={() => deleteLink(link.code)}>Sí</button>
-                              <button className="text-button" onClick={() => setConfirmDelete('')}>No</button>
-                            </span>
-                          ) : (
-                            <button className="text-button danger-text" onClick={() => setConfirmDelete(link.code)}>Eliminar</button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                  {links.map((link) => {
+                    const expired = link.expiresAt && new Date(link.expiresAt).getTime() <= expiryNow;
+                    const status = expired ? 'expired' : link.active ? 'active' : 'inactive';
+                    return (
+                      <tr key={link.code}>
+                        <td><code>{link.code}</code></td>
+                        <td className="long-url" title={link.longUrl}>{link.longUrl}</td>
+                        <td>{link.campaign || <span className="muted">—</span>}</td>
+                        <td>
+                          <span className={`status-badge ${status}`}>
+                            {expired ? <AlertCircle size={14} /> : link.active ? <CheckCircle2 size={14} /> : <Pause size={14} />}
+                            {expired ? 'Expirado' : link.active ? 'Activo' : 'Inactivo'}
+                          </span>
+                        </td>
+                        <td><ExpiryLabel expiresAt={link.expiresAt} now={expiryNow} /></td>
+                        <td>
+                          <div className="table-actions">
+                            <a className="text-button action-link" href={shortUrl(link.code)} target="_blank" rel="noreferrer">
+                              <ExternalLink size={14} />Abrir
+                            </a>
+                            <button className="text-button action-link" onClick={() => copyUrl(shortUrl(link.code))}>
+                              <Copy size={14} />Copiar
+                            </button>
+                            <Link className="text-button action-link" to={`/links/${encodeURIComponent(link.code)}`}>
+                              <BarChart3 size={14} />Estadísticas
+                            </Link>
+                            <button
+                              className="text-button action-link"
+                              onClick={() => toggleLink(link)}
+                              disabled={Boolean(expired && !link.active)}
+                              title={expired && !link.active ? 'No se puede reactivar un enlace expirado' : undefined}
+                            >
+                              {link.active ? <ToggleRight size={15} /> : <ToggleLeft size={15} />}
+                              {link.active ? 'Desactivar' : 'Activar'}
+                            </button>
+                            {confirmDelete === link.code ? (
+                              <span className="delete-confirm">
+                                ¿Eliminar?
+                                <button className="text-button danger-text action-link" onClick={() => deleteLink(link.code)}>
+                                  <Trash2 size={14} />Sí
+                                </button>
+                                <button className="text-button action-link" onClick={() => setConfirmDelete('')}>
+                                  <X size={14} />No
+                                </button>
+                              </span>
+                            ) : (
+                              <button className="text-button danger-text action-link" onClick={() => setConfirmDelete(link.code)}>
+                                <Trash2 size={14} />Eliminar
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
             <div className="pagination">
               <button
                 className="button secondary"
+                aria-label="Ir a la página anterior"
                 disabled={offset === 0 || loadingLinks}
                 onClick={() => loadLinks(Math.max(0, offset - PAGE_LIMIT))}
               >
-                Anterior
+                <ArrowLeft size={15} />Anterior
               </button>
               <span className="muted">{links.length} enlace(s) en esta página</span>
               <button
                 className="button secondary"
+                aria-label="Ir a la página siguiente"
                 disabled={links.length < PAGE_LIMIT || loadingLinks}
                 onClick={() => loadLinks(offset + PAGE_LIMIT)}
               >
-                Siguiente
+                Siguiente<ArrowRight size={15} />
               </button>
             </div>
           </>
@@ -417,11 +657,11 @@ function StatsCharts({ data }) {
       <ChartCard title="Clics por día" className="wide-chart">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={byDay} margin={{ top: 8, right: 12, left: -18, bottom: 4 }}>
-            <CartesianGrid strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-            <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+            <CartesianGrid stroke="#d5d9d7" strokeDasharray="3 3" vertical={false} />
+            <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#50595b' }} />
+            <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#50595b' }} />
             <Tooltip />
-            <Bar dataKey="clicks" name="Clics" fill="#4867e8" radius={[5, 5, 0, 0]} />
+            <Bar dataKey="clicks" name="Clics" fill="#154e59" radius={[2, 2, 0, 0]} />
           </BarChart>
         </ResponsiveContainer>
       </ChartCard>
@@ -434,7 +674,7 @@ function StatsCharts({ data }) {
 function ChartCard({ title, children, className = '' }) {
   return (
     <section className={`card chart-card ${className}`}>
-      <h3>{title}</h3>
+      <h3><BarChart3 size={16} aria-hidden="true" />{title}</h3>
       {children}
     </section>
   );
@@ -460,11 +700,40 @@ function BreakdownChart({ title, values }) {
   );
 }
 
+function DaysField({ id, value, onChange }) {
+  const [error, setError] = useState('');
+  function updateDays(event) {
+    const nextValue = Number(event.target.value);
+    const validationError = validateDays(nextValue);
+    setError(validationError);
+    if (!validationError) onChange(nextValue);
+  }
+
+  return (
+    <label htmlFor={id}>
+      <span className="field-label"><Activity size={15} aria-hidden="true" />Periodo</span>
+      <select
+        id={id}
+        value={value}
+        aria-invalid={Boolean(error)}
+        aria-describedby={`${id}-error`}
+        onChange={updateDays}
+        onBlur={() => setError(validateDays(value))}
+      >
+        {Array.from({ length: 90 }, (_, index) => index + 1).map((days) => (
+          <option value={days} key={days}>{days} {days === 1 ? 'día' : 'días'}</option>
+        ))}
+      </select>
+      {error && <FieldError id={`${id}-error`}>{error}</FieldError>}
+    </label>
+  );
+}
+
 function LinkStats() {
   const { code = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedDays = Number(searchParams.get('days'));
-  const [days, setDays] = useState([7, 30, 90].includes(requestedDays) ? requestedDays : 7);
+  const [days, setDays] = useState(validateDays(requestedDays) ? 7 : requestedDays);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -483,7 +752,7 @@ function LinkStats() {
       setUpdatedAt(Date.now());
       setError('');
     } catch (requestError) {
-      setError(requestError.status === 404 ? 'Enlace no encontrado' : requestError.message);
+      setError(requestError.message);
     } finally {
       setLoading(false);
       busyRef.current = false;
@@ -491,6 +760,7 @@ function LinkStats() {
   }, [code, days]);
 
   useEffect(() => {
+    if (validateDays(days)) return;
     setSearchParams({ days: String(days) }, { replace: true });
     refresh(true);
   }, [days, refresh, setSearchParams]);
@@ -501,29 +771,18 @@ function LinkStats() {
     return () => window.clearInterval(timer);
   }, [paused, refresh]);
 
-  function changeDays(event) {
-    setDays(Number(event.target.value));
-  }
-
   return (
     <>
       <header className="page-heading">
         <div>
-          <Link className="back-link" to="/dashboard">← Volver a mis enlaces</Link>
+          <Link className="back-link" to="/dashboard"><ArrowLeft size={15} />Volver a mis enlaces</Link>
           <div className="eyebrow">ESTADÍSTICAS DEL ENLACE</div>
           <h1><code>{code}</code></h1>
         </div>
         <div className="stats-controls">
-          <label>
-            Periodo
-            <select value={days} onChange={changeDays}>
-              <option value="7">7 días</option>
-              <option value="30">30 días</option>
-              <option value="90">90 días</option>
-            </select>
-          </label>
+          <DaysField id="link-stats-days" value={days} onChange={setDays} />
           <button className="button secondary" onClick={() => setPaused((value) => !value)}>
-            {paused ? 'Reanudar' : 'Pausar'}
+            {paused ? <Play size={15} /> : <Pause size={15} />}{paused ? 'Reanudar' : 'Pausar'}
           </button>
         </div>
       </header>
@@ -539,7 +798,7 @@ function LinkStats() {
               <div className="eyebrow">CLICS ACUMULADOS</div>
               <div className="total-value">{data.total.toLocaleString()}</div>
             </div>
-            <span className="total-icon" aria-hidden="true">↗</span>
+            <span className="total-icon" aria-hidden="true"><Activity size={22} /></span>
           </section>
           <StatsCharts data={data} />
         </>
@@ -588,7 +847,7 @@ function Campaigns() {
         if (active) setReport(result);
       })
       .catch((requestError) => {
-        if (active) setError(requestError.status === 404 ? 'Campaña no encontrada.' : requestError.message);
+        if (active) setError(requestError.message);
       })
       .finally(() => {
         if (active) setLoadingReport(false);
@@ -604,21 +863,12 @@ function Campaigns() {
           <h1>Campañas</h1>
           <p className="muted">Consulta el rendimiento agregado de tus campañas.</p>
         </div>
-        {selected && (
-          <label>
-            Periodo
-            <select value={days} onChange={(event) => setDays(Number(event.target.value))}>
-              <option value="7">7 días</option>
-              <option value="30">30 días</option>
-              <option value="90">90 días</option>
-            </select>
-          </label>
-        )}
+        {selected && <DaysField id="campaign-stats-days" value={days} onChange={setDays} />}
       </header>
       {error && <ErrorMessage message={error} />}
       {loadingList ? <Loading>Cargando campañas…</Loading> : campaigns.length === 0 ? (
         <div className="empty-state card">
-          <div className="empty-icon">◷</div>
+          <div className="empty-icon"><BarChart3 size={20} aria-hidden="true" /></div>
           <h3>No tienes campañas todavía</h3>
           <p className="muted">Añade una campaña al crear un enlace para ver sus informes.</p>
         </div>
@@ -634,9 +884,9 @@ function Campaigns() {
               >
                 <span>
                   <strong>{campaign.campaign}</strong>
-                  <small>{campaign.links} enlace(s)</small>
+                  <small><Link2 size={12} />{campaign.links} enlace(s)</small>
                 </span>
-                <span className="campaign-total">{campaign.total.toLocaleString()} clics</span>
+                <span className="campaign-total"><Activity size={13} />{campaign.total.toLocaleString()} clics</span>
               </button>
             ))}
           </div>
@@ -650,7 +900,7 @@ function Campaigns() {
                     <div className="eyebrow">{report.campaign}</div>
                     <div className="total-value">{report.total.toLocaleString()} <span>clics</span></div>
                   </div>
-                  <span className="total-icon" aria-hidden="true">◷</span>
+                  <span className="total-icon" aria-hidden="true"><Clock3 size={22} /></span>
                 </section>
                 <StatsCharts data={report} />
                 <section className="card top-links">
@@ -680,8 +930,8 @@ export function App() {
     <HashRouter>
       <AppLayout>
         <Routes>
-          <Route path="/login" element={<AuthPage mode="login" />} />
-          <Route path="/register" element={<AuthPage mode="register" />} />
+          <Route path="/login" element={<AuthPage key="login" mode="login" />} />
+          <Route path="/register" element={<AuthPage key="register" mode="register" />} />
           <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
           <Route path="/links/:code" element={<ProtectedRoute><LinkStats /></ProtectedRoute>} />
           <Route path="/campaigns" element={<ProtectedRoute><Campaigns /></ProtectedRoute>} />

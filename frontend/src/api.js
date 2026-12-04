@@ -59,7 +59,7 @@ async function request(path, { method = 'GET', body, authenticated = true } = {}
 
     if (response.status === 401 && authenticated && token) {
       clearToken();
-      sessionStorage.setItem(NOTICE_KEY, 'Sesión expirada');
+      sessionStorage.setItem(NOTICE_KEY, message);
       window.location.hash = '#/login';
     }
 
@@ -73,9 +73,9 @@ async function request(path, { method = 'GET', body, authenticated = true } = {}
         if (Number.isFinite(retryAt)) retrySeconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
       }
     }
-    const fullMessage = retrySeconds === null
-      ? message
-      : `${message} Intenta de nuevo en ${retrySeconds} segundos.`;
+    const fullMessage = response.status === 429 && retrySeconds !== null
+      ? `${message} Reintenta en ${retrySeconds} s.`
+      : message;
     throw new ApiError(fullMessage, response.status);
   }
 
