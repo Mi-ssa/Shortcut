@@ -209,7 +209,8 @@ Las rutas para códigos cortos solo aceptan de 6 a 16 caracteres alfanuméricos.
 - **Lectura de analítica:** `analytics_reader` tiene permisos de solo lectura en `urls_db`; el pool también establece transacciones de solo lectura.
 - **IP de cliente:** Nginx reemplaza `X-Forwarded-For` con `$remote_addr`; evita confiar en un valor enviado por el cliente para GeoIP. Compose habilita `TRUST_PROXY` solo en redirect-service detrás de este gateway.
 - **Límites en dos capas:** Nginx limita `/auth` a 10 solicitudes/s con ráfaga 20 por IP; url-service limita creación con contadores Redis por usuario/plan (por defecto, free: 5 y premium: 20 por ventana de 60 s).
-- **Exposición de red:** Compose publica puertos en `127.0.0.1`, no en todas las interfaces. Los Dockerfiles de los cuatro servicios Node usan `USER node`.
+- **Separación de bases de datos:** `links.user_id` no tiene clave foránea a `auth_db.users` porque cada microservicio usa su propia base de datos (`auth_db` y `urls_db`); la propiedad se valida en las consultas de la API.
+- **Exposición de red:** Compose publica puertos en `127.0.0.1`, no en todas las interfaces. Los servicios Node usan el usuario `node` (`USER node`).
 - **Secretos:** `.env` no se debe compartir ni versionar. Sustituye el secreto y contraseñas de ejemplo antes de ejecutar fuera de un entorno local.
 
 ## 9. Cómo ejecutar
@@ -231,7 +232,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Compose espera los healthchecks de PostgreSQL y Redis antes de iniciar los servicios que los necesitan, y espera a los cuatro servicios antes del gateway. Comprobaciones de salud:
+El primer arranque tarda aproximadamente 45 segundos porque Compose espera a que PostgreSQL termine de crear `auth_db`, `urls_db` y el rol `analytics_reader`. El healthcheck de PostgreSQL comprueba por TCP ambas bases y el rol. RedisInsight también tiene healthcheck. Compose espera los healthchecks de PostgreSQL y Redis antes de iniciar los servicios que los necesitan, y espera a los cuatro servicios antes del gateway. Comprobaciones de salud:
 
 ```powershell
 Invoke-RestMethod http://localhost:8080/health
@@ -325,8 +326,8 @@ Resultados registrados en este equipo:
 |---|---|
 | `auth-ratelimit` | 70 respuestas 401 y 431 respuestas 429; servicio disponible tras la ráfaga |
 | `create-links` | 5 respuestas 201 y 5 respuestas 429 con Retry-After |
-| `analytics-check` | resultado pendiente de registrar |
-| `redirect`, 100 req/s | resultado pendiente de registrar |
+| `analytics-check` (500 clics) | 500 clics exactos (500 enviados, 500 contados), 3 checks al 100%, 0% de fallos, p95 = 5.89 ms |
+| `redirect`, `MAX_RATE=100` | p95 = 2.6 ms, p99 = 5.5 ms, 0% de fallos, 0 iteraciones descartadas, 2549 redirecciones correctas; cumple todos los umbrales |
 | `redirect`, `MAX_RATE=500` | p95 = 36.65 ms, p99 = 1.36 s (umbral p99 no cumplido; pico aislado), 0% de fallos, 0 iteraciones descartadas |
 | `redirect`, `MAX_RATE=1000` | p95 = 14.39 ms, p99 = 38 ms, 0% de fallos, 0 descartadas, 41 092 redirecciones correctas; cumple todos los umbrales |
 | `redirect`, `MAX_RATE=2000` | p95 = 301 ms, p99 = 7.24 s, 1.30% de fallos, 8008 iteraciones descartadas; el sistema se satura |
@@ -388,5 +389,5 @@ La medición no representa un entorno de producción: el generador k6, gateway, 
 - `CLICK_STREAM_KEY` permite cambiar el stream del productor, pero el consumidor de analytics usa el nombre fijo `clicks:stream`. Si se modifica esa variable, productor y consumidor dejarían de coincidir.
 - `GET /health` del gateway responde directamente desde Nginx y no verifica los servicios dependientes; sus healthchecks se consultan por separado y Compose los usa para ordenar el arranque.
 - Aunque el gateway es el punto de entrada recomendado, Compose también publica cada puerto de servicio en `127.0.0.1` para pruebas locales.
-- Los cuatro Dockerfiles de servicios declaran el usuario no root `node`. Compose no fija explícitamente un usuario para los contenedores de infraestructura.
+- Los servicios Node usan el usuario `node` (`USER node`). Compose no fija explícitamente un usuario para los contenedores de infraestructura.
 - Las tablas de enlaces no tienen una relación de clave foránea con los usuarios porque están en bases distintas; la propiedad se valida en las consultas de la API.
