@@ -13,7 +13,11 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      test:
+        [
+          "CMD-SHELL",
+          "export PGPASSWORD=\"$${POSTGRES_PASSWORD}\"; psql -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d auth_db -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null && psql -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d urls_db -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null && psql -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d urls_db -tAc \"SELECT 1 FROM pg_roles WHERE rolname = 'analytics_reader'\" | grep -q 1",
+        ]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -44,6 +48,12 @@ services:
       - "127.0.0.1:${REDISINSIGHT_PORT:-5540}:5540"
     volumes:
       - redisinsight_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5540/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
   auth-service:
     build:
